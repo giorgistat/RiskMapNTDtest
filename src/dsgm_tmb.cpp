@@ -330,6 +330,10 @@ Type objective_function<Type>::operator() ()
   vector<Type> ef = exp(log_f_vals - max_lf);
   Type mc_loglik  = log(ef.mean()) + max_lf;
 
+  // Importance-sampling effective sample size, for diagnostics (e.g. profile())
+  Type ess = (ef.sum() * ef.sum()) / (ef * ef).sum();
+  REPORT(ess);
+
   // ===========================================================================
   // PENALTIES  (alpha_W, gamma_W, rho only — omega1 is free)
   // ===========================================================================
