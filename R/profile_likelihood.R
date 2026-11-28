@@ -199,10 +199,12 @@ profile.RiskMapNTDtest <- function(fitted,
   crit <- qchisq(level, df = 1)
   dev  <- function(x) 2 * (sp(x) - nll_min) - crit
 
+  # Walk outwards from the profile maximiser through the evaluated points
   find_bound <- function(side) {
-    idx <- if (side == "lower") rev(which(ok & g_int <= x_max)) else which(ok & g_int >= x_max)
-    for (m in seq_along(idx)[-1]) {
-      a <- g_int[idx[m - 1]]; b <- g_int[idx[m]]
+    pts <- if (side == "lower") c(x_max, rev(g_int[ok & g_int < x_max]))
+           else                 c(x_max, g_int[ok & g_int > x_max])
+    for (m in seq_along(pts)[-1]) {
+      a <- pts[m - 1]; b <- pts[m]
       if (dev(a) < 0 && dev(b) >= 0)
         return(uniroot(dev, sort(c(a, b)))$root)
     }
