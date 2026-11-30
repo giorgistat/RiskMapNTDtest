@@ -35,7 +35,10 @@ convert_penalty_to_tmb <- function(penalty) {
     use_rho_penalty    = 0,
     rho_penalty_type   = 3,
     rho_param1         = 0,
-    rho_param2         = 1
+    rho_param2         = 1,
+    use_nu_penalty     = 0,
+    nu_param1          = 0,
+    nu_param2          = 1
   )
 
   if (is.null(penalty)) return(tmb_penalty)
@@ -137,6 +140,15 @@ convert_penalty_to_tmb <- function(penalty) {
     tmb_penalty$rho_param2       <- penalty$rho_sd
   }
 
+  # ===========================================================================
+  # NU PENALTY (log-normal on the egg-output shape; on the log scale)
+  # ===========================================================================
+  if (!is.null(penalty$nu_mean) && !is.null(penalty$nu_sd)) {
+    tmb_penalty$use_nu_penalty <- 1
+    tmb_penalty$nu_param1      <- penalty$nu_mean
+    tmb_penalty$nu_param2      <- penalty$nu_sd
+  }
+
   # omega1 has no penalty and no corresponding TMB data fields.
 
   return(tmb_penalty)
@@ -151,6 +163,10 @@ convert_penalty_to_tmb <- function(penalty) {
 ##' @param worm_family Integer; 0 = Negative Binomial, 1 = Poisson (LF only).
 ##'   Passed straight through to \code{.dsgm_fit_tmb_lf_mdiag()}; ignored for
 ##'   \code{model = "sth"}.
+##' @param egg_overdisp Logical (STH only). If \code{TRUE}, the egg layer is
+##'   \eqn{Y \mid W \sim NB2((\rho/v) W, \nu)}; see \code{dsgm()}.
+##' @param fix_nu Optional value at which \eqn{\nu} is held fixed (STH only).
+##' @param w_max Truncation of the sum over \eqn{W} in \eqn{P(Y = 0)} (STH only).
 ##' @keywords internal
 ##' @importFrom TMB MakeADFun sdreport
 ##' @importFrom stats nlminb
@@ -181,6 +197,9 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
                          std_factor        = NULL,
                          vary_k            = FALSE,
                          omega1_start      = 0.5,
+                         egg_overdisp      = FALSE,
+                         fix_nu            = NULL,
+                         w_max             = 60L,
                          use_hessian_refinement = TRUE,
                          messages          = TRUE) {
 
@@ -267,6 +286,11 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
     message(sprintf("  Observation groups: %d observations -> %d groups (%d with positives)",
                     n, grp_data$n_groups, length(grp_data$pgrp)))
   grp_data$n_groups <- NULL
+  grp_data$pos_grp  <- NULL       # used by the Stan sampler only
+
+  # nu: estimated when egg_overdisp = TRUE and fix_nu is NULL; penalised only then
+  est_nu <- isTRUE(egg_overdisp) && is.null(fix_nu)
+  if (!est_nu) tmb_penalty$use_nu_penalty <- 0
 
   make_data <- function(compute_denom, log_denom_vals) {
     c(grp_data, list(
@@ -301,7 +325,12 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
       compute_denominator_only = as.integer(compute_denom),
       log_denominator_vals     = log_denom_vals,
       intensity_family         = as.integer(intensity_family),
-      vary_k                   = vary_k_int
+      vary_k                   = vary_k_int,
+      egg_overdisp             = as.integer(isTRUE(egg_overdisp)),
+      w_max                    = as.integer(w_max),
+      use_nu_penalty           = as.integer(tmb_penalty$use_nu_penalty),
+      nu_param1                = tmb_penalty$nu_param1,
+      nu_param2                = tmb_penalty$nu_param2
     ))
   }
 
@@ -315,10 +344,18 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
     log_gamma   = log(par0$gamma_W),
     log_sigma2  = log(par0$sigma2),
     log_phi     = log(par0$phi),
-    omega1      = omega1_init
+    omega1      = omega1_init,
+    log_nu      = if (!is.null(fix_nu)) log(fix_nu)
+                  else if (!is.null(par0$nu) && is.finite(par0$nu)) log(par0$nu)
+                  else 0.0
   )
 
   map_list <- list()
+
+  if (!est_nu) {
+    if (!isTRUE(egg_overdisp)) parameters$log_nu <- 0.0
+    map_list$log_nu <- factor(NA)
+  }
 
   if (!vary_k) {
     parameters$omega1 <- 0.0
@@ -394,6 +431,11 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
     }
   }
 
+  if (tmb_penalty$use_nu_penalty == 1) {
+    d <- parameters$log_nu - tmb_penalty$nu_param1
+    expected_penalty <- expected_penalty + 0.5 * d^2 / tmb_penalty$nu_param2^2
+  }
+
   if (abs(obj_at_par0 - expected_penalty) > 0.1)
     stop("SANITY CHECK FAILED: NLL at theta_0 != penalty. Check denominator computation.")
 
@@ -425,7 +467,8 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
         alpha_W = par_est["alpha_W", "Estimate"],
         gamma_W = par_est["gamma_W", "Estimate"]
       ),
-      if (vary_k) list(omega1 = omega1_est)
+      if (vary_k) list(omega1 = omega1_est),
+      if (isTRUE(egg_overdisp)) list(nu = if (est_nu) par_est["nu", "Estimate"] else fix_nu)
     ),
     params_se = c(
       list(
@@ -439,9 +482,12 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
         alpha_W = par_est["alpha_W", "Std. Error"],
         gamma_W = par_est["gamma_W", "Std. Error"]
       ),
-      if (vary_k) list(omega1 = omega1_se)
+      if (vary_k) list(omega1 = omega1_se),
+      if (isTRUE(egg_overdisp)) list(nu = if (est_nu) par_est["nu", "Std. Error"] else NA_real_)
     ),
     vary_k           = vary_k,
+    egg_overdisp     = isTRUE(egg_overdisp),
+    fix_nu           = fix_nu,
     convergence      = opt$convergence,
     log_likelihood   = -opt$objective,
     message          = opt$message,

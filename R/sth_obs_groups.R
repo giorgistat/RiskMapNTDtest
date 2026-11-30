@@ -53,6 +53,7 @@
     pgrp_sumlogy = gsum(log(y_shift + 1e-10)),
     lg_c         = as.numeric(c_shift[nz]),
     lg_pg        = as.integer(pos_pg[nz] - 1L),
+    pos_grp      = as.integer(pg),               # group of each positive (1-based, Stan)
     n_groups     = G
   )
 }

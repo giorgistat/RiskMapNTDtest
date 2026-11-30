@@ -421,6 +421,10 @@ coef.RiskMapNTDtest <- function(object, ...) {
       res$k      <- as.numeric(params$k)
     }
     res$rho    <- as.numeric(params$rho)
+    if (isTRUE(object$egg_overdisp) && !is.null(params$nu)) {
+      res$nu <- as.numeric(params$nu)
+      if (!is.null(object$fix_nu)) attr(res$nu, "fixed") <- TRUE
+    }
 
     # LF-specific: gamma_sens (fixed by user, stored on object) and tau2
     if (object$family == "lf_mdiag") {
@@ -616,6 +620,9 @@ summary.RiskMapNTDtest <- function(object, ..., conf_level = 0.95) {
         params_se$alpha_W <- as.numeric(rep_s["alpha_W", "Std. Error"])
       if ("gamma_W" %in% rownames(rep_s))
         params_se$gamma_W <- as.numeric(rep_s["gamma_W", "Std. Error"])
+      if (isTRUE(object$egg_overdisp))
+        params_se$nu <- if (is.null(object$fix_nu))
+          as.numeric(rep_s["nu", "Std. Error"]) else NA_real_
     } else {
       stop("No standard errors available in fitted object")
     }
@@ -688,6 +695,19 @@ summary.RiskMapNTDtest <- function(object, ..., conf_level = 0.95) {
       deparse.level = 0
     )
     rownames(res$fecundity) <- rho_label
+
+    # Egg-output shape nu (STH, egg_overdisp = TRUE)
+    if (isTRUE(object$egg_overdisp) && !is.null(params$nu)) {
+      if (is.null(object$fix_nu)) {
+        res$fecundity <- rbind(res$fecundity,
+                               "Egg output shape (nu)" = lnCI(params$nu, params_se$nu))
+      } else {
+        res$fecundity <- rbind(res$fecundity,
+                               "Egg output shape (nu, fixed)" = c(Estimate = params$nu,
+                                                                  "Lower limit" = NA,
+                                                                  "Upper limit" = NA))
+      }
+    }
 
     # ---- 4. LF-specific extras ----------------------------------------------
     if (object$family == "lf_mdiag") {
