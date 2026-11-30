@@ -333,7 +333,12 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
     }
     if (!is.null(penalty$rho_type)) {
       if (penalty$rho_type == "gamma") {
-        pen <- pen - (penalty$rho_mean - 1) * log(rho) + penalty$rho_sd * rho
+        # same parameterisation as convert_penalty_to_tmb(): mean and sd
+        r_shape <- if (!is.null(penalty$rho_shape)) penalty$rho_shape
+                   else (penalty$rho_mean / penalty$rho_sd)^2
+        r_rate  <- if (!is.null(penalty$rho_rate)) penalty$rho_rate
+                   else penalty$rho_mean / penalty$rho_sd^2
+        pen <- pen - (r_shape - 1) * log(rho) + r_rate * rho
       } else if (penalty$rho_type == "normal") {
         d <- rho - penalty$rho_mean
         pen <- pen + 0.5 * d^2 / penalty$rho_sd^2
