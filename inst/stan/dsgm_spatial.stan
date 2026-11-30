@@ -24,10 +24,11 @@
 // Intensity likelihood for C | C > 0 (controlled by intensity_family):
 //   0 = Shifted Gamma:           C - 1 ~ Gamma(kappa_C, rate_C)
 //   1 = Shifted NegBin2:         C - 1 ~ NB2(mu_C - 1, phi_C)
-//   2 = Exact:   P(C = c) = sum_{w=1}^{w_max} P(W = w) f(c | w), with
+//   2 = Exact:   P(C = c) = sum_{w=1}^{hi_c} P(W = w) f(c | w), with
 //                f the NB2((rho/v) w, nu) or Poisson((rho/v) w) pmf. Positives
 //                contribute log P(C = c), negatives log P(C = 0).
-//                log f(c | w) is fixed data here and computed once.
+//                f(c | w) is fixed data here (zero beyond hi_c); per group the
+//                sums are one data-matrix x vector product.
 //
 // Observations sharing location, survey time, covariates, offset, standardisation
 // factor and MDA history share mu_W and are collapsed into G groups (built by
@@ -61,6 +62,14 @@ data {
   array[n_pos] int<lower=1>           C_pos_int;  // integer, used by NegBin branch
   array[n_pos] int<lower=1, upper=G>  pos_grp;    // group of each positive
 
+  // Exact family: positives ordered by group
+  array[n_pos] int<lower=1> ex_C;     // counts
+  array[n_pos] int<lower=1> ex_hi;    // upper limit of the sum over W
+  array[G] int<lower=0> pg_start;     // first index in ex_C of each group (0 = none)
+  array[G] int<lower=0> pg_n;         // number of positives of each group
+  array[G] int<lower=0> yr_g;         // largest c v / rho_lo among the group's positives
+  real<lower=0, upper=1> win_tol;     // tolerance for the worm-burden tail length
+
   // Pairwise distance matrix between unique locations
   matrix[n_loc, n_loc] D_mat;
 
@@ -87,7 +96,17 @@ transformed data {
   vector[G] c_rho;       // 1 - exp(-rho / v)
   real inv_nu = egg_overdisp == 1 ? 1.0 / nu : 0.0;
   matrix[G, w_max + 2] hz;           // P(Y = 0 | W = w), w = 0..w_max+1
-  matrix[intensity_family == 2 ? n_pos : 0, w_max] lF;   // log P(C = c | W = w)
+  int W_all = 1;
+  array[G] int W_g;                  // longest sum over W in each group
+  for (g in 1:G) {
+    W_g[g] = 1;
+    for (j in 1:pg_n[g]) W_g[g] = max(W_g[g], ex_hi[pg_start[g] + j - 1]);
+    W_all = max(W_all, W_g[g]);
+  }
+  matrix[intensity_family == 2 ? n_pos : 0, intensity_family == 2 ? W_all : 0] Fx;
+  int W_top = max(w_max, W_all);
+  vector[W_top] wseq = linspaced_vector(W_top, 1, W_top);
+  vector[W_top] lgw1 = lgamma(wseq + 1);
 
   for (g in 1:G) {
     rho_v[g] = rho / std_g[g];
@@ -100,13 +119,16 @@ transformed data {
                                        : exp(-rho_v[g] * w);
 
   if (intensity_family == 2) {
-    for (idx in 1:n_pos) {
-      real rv = rho_v[pos_grp[idx]];
-      for (w in 1:w_max) {
-        if (egg_overdisp == 1)
-          lF[idx, w] = neg_binomial_2_lpmf(C_pos_int[idx] | rv * w, nu);
-        else
-          lF[idx, w] = poisson_lpmf(C_pos_int[idx] | rv * w);
+    Fx = rep_matrix(0, n_pos, W_all);
+    for (g in 1:G) {
+      for (j in 1:pg_n[g]) {
+        int idx = pg_start[g] + j - 1;
+        for (w in 1:ex_hi[idx]) {
+          if (egg_overdisp == 1)
+            Fx[idx, w] = exp(neg_binomial_2_lpmf(ex_C[idx] | rho_v[g] * w, nu));
+          else
+            Fx[idx, w] = exp(poisson_lpmf(ex_C[idx] | rho_v[g] * w));
+        }
       }
     }
   }
@@ -134,6 +156,7 @@ transformed parameters {
   vector[G]     mu_g;
   vector[G]     k_g;
   vector[G]     pr_g;
+  vector[G]     lpos_g = rep_vector(0, G);   // exact: sum of log P(C = c) over the group's positives
 
   S = sqrt(sigma2) * (L * S_raw);
 
@@ -150,18 +173,42 @@ transformed parameters {
     }
     k_g[g] = k;
 
-    if (egg_overdisp == 1) {
-      real q   = mu / (mu + k);
-      real pw  = pow(k / (k + mu), k);
-      real cum = pw;
-      real p0  = pw;
-      for (w in 1:w_max) {
-        pw  *= (w - 1 + k) / w * q;
-        cum += pw;
-        p0  += pw * hz[g, w + 1];
+    if (egg_overdisp == 1 || intensity_family == 2) {
+      // P(W = w), w = 1..Wt, vectorised; P(W = 0) = exp(lp0).
+      // Exact family: the sums stop where P(W = w) has decayed below win_tol,
+      // at the current mu (w_tail); the zero sum adds the tail bound below.
+      real lp0 = k * (log(k) - log(k + mu));
+      int  w0  = w_max;
+      int  Wp  = 1;
+      if (intensity_family == 2) {
+        real lq = log(mu) - log(mu + k);
+        int  wt = w_max;
+        if (lq < -1e-8) {
+          real wr = 1.2 * (log(win_tol) - lp0) / lq + 2 * mu + 5;
+          if (wr < w_max) {
+            wt = 5;                    // smallest integer >= wr (Stan has no real -> int)
+            while (wt < wr) wt += 1;
+          }
+        }
+        w0 = wt;
+        if (pg_n[g] > 0) Wp = min(W_g[g], yr_g[g] + wt);
       }
-      p0 += fmax(1.0 - cum, 0.0) * hz[g, w_max + 2];
-      pr = 1.0 - p0;
+      int  Wt  = max(w0, Wp);
+      vector[Wt] pw = exp(lgamma(segment(wseq, 1, Wt) + k) - lgamma(k)
+                          - segment(lgw1, 1, Wt) + lp0
+                          + segment(wseq, 1, Wt) * (log(mu) - log(mu + k)));
+      if (egg_overdisp == 1) {
+        real P0  = exp(lp0);
+        real cum = P0 + sum(pw[1:w0]);
+        real p0  = P0 + dot_product(pw[1:w0], hz[g, 2:(w0 + 1)])
+                   + fmax(1.0 - cum, 0.0) * hz[g, w0 + 2];
+        pr = 1.0 - p0;
+      } else {
+        pr = 1.0 - pow(k / (k + mu * c_rho[g]), k);
+      }
+      if (intensity_family == 2 && pg_n[g] > 0)
+        lpos_g[g] = sum(log(block(Fx, pg_start[g], 1, pg_n[g], Wp)
+                            * pw[1:Wp] + 1e-300));
     } else {
       pr = 1.0 - pow(k / (k + mu * c_rho[g]), k);
     }
@@ -175,27 +222,9 @@ model {
   // Prior on standardised spatial process
   S_raw ~ std_normal();
 
-  // ----- Exact family: log P(C = c) per positive -----
+  // ----- Exact family: negatives log P(C = 0), positives log P(C = c) -----
   if (intensity_family == 2) {
-    target += dot_product(grp_nneg, log1m(pr_g));
-    {
-      // log P(W = w), w = 1..w_max, for groups holding positives
-      array[G] vector[w_max] lpw;
-      for (g in 1:G) {
-        if (grp_npos[g] > 0.5) {
-          real k  = k_g[g];
-          real mu = mu_g[g];
-          real lq = log(mu) - log(mu + k);
-          real l  = k * (log(k) - log(k + mu));
-          for (w in 1:w_max) {
-            l += log((w - 1 + k) / w) + lq;
-            lpw[g][w] = l;
-          }
-        }
-      }
-      for (idx in 1:n_pos)
-        target += log_sum_exp(lpw[pos_grp[idx]] + lF[idx]');
-    }
+    target += dot_product(grp_nneg, log1m(pr_g)) + sum(lpos_g);
   } else {
 
   // ----- Prevalence likelihood (per group) -----

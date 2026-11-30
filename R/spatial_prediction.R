@@ -322,6 +322,7 @@ pred_over_grid <- function(object,
           cov_offset        = object$cov_offset,
           egg_overdisp      = isTRUE(object$egg_overdisp),
           w_max             = object$w_max %||% 60L,
+          pos_hi            = object$pos_hi,
           messages          = messages
         )
 

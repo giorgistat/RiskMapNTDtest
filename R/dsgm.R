@@ -543,14 +543,15 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
 ##'   unless \code{fix_nu} is supplied.
 ##' @param fix_nu Optional positive value at which \eqn{\nu} is held fixed
 ##'   (STH model only). Supplying it sets \code{egg_overdisp = TRUE}.
-##' @param w_max Truncation point of the sum over the worm burden, used for
-##'   \eqn{P(Y = 0)} when \code{egg_overdisp = TRUE} and for every positive
-##'   count when \code{intensity_family = "exact"}. \code{NULL} (default)
-##'   gives 60, or, for the exact family, a value chosen from the largest
-##'   count and the initial values so that the sum covers the burdens needed
-##'   to produce it (\code{.sth_auto_w_max()}). For \eqn{P(Y = 0)} the tail
-##'   beyond \code{w_max} is bounded by the term at \code{w_max + 1}; for
-##'   positive counts it is dropped.
+##' @param w_max Truncation point of the sums over the worm burden.
+##'   \code{NULL} (default) gives 60 for \eqn{P(Y = 0)}; for
+##'   \code{intensity_family = "exact"} the limits are set from the data and
+##'   the starting values: \eqn{P(Y = 0)} is summed to the length of the
+##'   worm-burden tail, and each positive count \eqn{c} to
+##'   \eqn{c v / \rho_{lo}} plus that length, with \eqn{\rho_{lo}} a third of
+##'   the starting \eqn{\rho} (\code{.sth_windows()}). A number sets every
+##'   sum to stop there. For \eqn{P(Y = 0)} the tail beyond the limit is
+##'   bounded by the next term; for positive counts it is dropped.
 ##' @param worm_family Distribution for the latent worm burden (LF model only).
 ##'   \code{"negbin"} (default) = Negative Binomial, with aggregation parameter
 ##'   \eqn{\omega} estimated (or fixed via \code{fix_k}). \code{"poisson"} = the
@@ -630,7 +631,7 @@ dsgm <- function(formula,
   }
   egg_overdisp <- isTRUE(egg_overdisp)
   # w_max = NULL: 60, or chosen from the data and initial values for the
-  # exact intensity family (see .sth_auto_w_max())
+  # exact intensity family (see .sth_windows())
   auto_w_max <- is.null(w_max)
   if (!auto_w_max) {
     w_max <- as.integer(w_max)
@@ -803,15 +804,24 @@ dsgm <- function(formula,
         start_pars        = start_pars,
         messages          = messages)
     }
+    # Limits of the sums over W. Exact family with w_max = NULL: P(Y = 0) to
+    # the worm-burden tail length, each positive count c to c / (rho_lo / v)
+    # plus that length (see .sth_windows()); otherwise every sum stops at w_max.
+    pos_hi <- rep(w_max, n_pos)
     if (auto_w_max && exact_int) {
-      # largest plausible mean burden: fixed effects at theta_0 plus 2 SD of S
-      eta_max <- max(as.numeric(D %*% par0$beta + cov_offset)) + 2 * sqrt(par0$sigma2)
-      mu_max  <- exp(eta_max)
-      k_max   <- if (vary_k) par0$k * mu_max^(if (!is.null(par0$omega1)) par0$omega1 else omega1_start) else par0$k
-      w_max   <- .sth_auto_w_max(y_max = max(intensity_data),
-                                 r_min = par0$rho / max(std_vals),
-                                 mu_max = mu_max, k_at_mu_max = k_max)
-      if (messages) message(sprintf("  w_max set to %d for the exact intensity likelihood", w_max))
+      # largest plausible mean burden: fixed effects at theta_0 plus 3 SD of S
+      eta_max <- max(as.numeric(D %*% par0$beta + cov_offset)) + 3 * sqrt(par0$sigma2)
+      o1_w    <- if (!is.null(par0$omega1)) par0$omega1 else omega1_start
+      k_fun   <- if (vary_k) function(m) par0$k * m^o1_w else function(m) rep(par0$k, length(m))
+      win     <- .sth_windows(intensity_data, std_vals[y_prev == 1], par0$rho,
+                              mu_max = exp(eta_max), k_fun = k_fun)
+      w_max   <- win$w_max
+      pos_hi  <- win$hi
+      if (messages)
+        message(sprintf(paste0("  Exact likelihood: P(Y = 0) summed to w = %d; positive counts ",
+                               "to w = %d-%d (median %d), valid for rho >= %.3g"),
+                        w_max, min(pos_hi), max(pos_hi), as.integer(stats::median(pos_hi)),
+                        win$rho_lo))
     }
     # nu at theta_0: fixed value, else par0 (e.g. a previous fit), else start
     if (egg_overdisp) {
@@ -848,6 +858,7 @@ dsgm <- function(formula,
       vary_k            = vary_k,
       egg_overdisp      = egg_overdisp,
       w_max             = w_max,
+      pos_hi            = pos_hi,
       n_samples         = n_samples,
       n_warmup          = n_warmup,
       n_chains          = n_chains,
@@ -896,8 +907,17 @@ dsgm <- function(formula,
       egg_overdisp      = egg_overdisp,
       fix_nu            = fix_nu,
       w_max             = w_max,
+      pos_hi            = pos_hi,
+      auto_windows      = auto_w_max && exact_int,
       use_hessian_refinement = TRUE,
       messages          = messages)
+
+    if (auto_w_max && exact_int && !is.null(fit$params$rho) &&
+        fit$params$rho < 1.2 * win$rho_lo)
+      warning(sprintf(paste0("rho = %.3g is close to or below %.3g, the smallest value for which ",
+                             "the sums over W were set; refit starting from this fit ",
+                             "(par0 = fit$model_params) to reset them."),
+                      fit$params$rho, win$rho_lo))
 
     res <- list(
       family            = "intprev",
@@ -906,6 +926,7 @@ dsgm <- function(formula,
       egg_overdisp      = egg_overdisp,
       fix_nu            = fix_nu,
       w_max             = w_max,
+      pos_hi            = pos_hi,
       prevalence_data   = y_prev,
       intensity_data    = intensity_data,
       egg_counts        = egg_counts,
@@ -1112,6 +1133,8 @@ dsgm <- function(formula,
 ##' @param cov_offset Numeric offset on log(mu_W) (length n); NULL = 0.
 ##' @param egg_overdisp Logical; if TRUE the egg layer is NB2 with shape par$nu.
 ##' @param w_max Truncation of the sum over W for P(Y = 0) (egg_overdisp only).
+##' @param pos_hi Upper limit of the sum over W for each positive count (exact
+##'   family); \code{NULL} = \code{w_max} for all.
 ##' @keywords internal
 sample_spatial_process_stan <- function(y_prev,
                                         intensity_data,
@@ -1134,6 +1157,7 @@ sample_spatial_process_stan <- function(y_prev,
                                         cov_offset       = NULL,
                                         egg_overdisp     = FALSE,
                                         w_max            = 60L,
+                                        pos_hi           = NULL,
                                         backend          = NULL,
                                         messages         = TRUE) {
 
@@ -1168,9 +1192,18 @@ sample_spatial_process_stan <- function(y_prev,
                              ID_coords      = ID_coords - 1L,
                              survey_times   = survey_times_data,
                              int_mat        = int_mat,
-                             std_factor     = std_factor)
+                             std_factor     = std_factor,
+                             pos_hi         = if (is.null(pos_hi)) rep(w_max, n_pos) else pos_hi)
   rep_obs <- grp$grp_rep + 1L
   eta_all <- as.numeric(D %*% par$beta + cov_offset)               # matches TMB
+  # largest c v / rho_lo per group (rho_lo = rho / 3), for the exact family's
+  # sums over W; capped by ex_hi
+  yr_pos  <- as.integer(ceiling(intensity_data * std_factor[pos_idx] * 3 / par$rho))
+  yr_g    <- integer(length(rep_obs))
+  if (n_pos > 0) {
+    m <- tapply(yr_pos, grp$pos_grp, max)
+    yr_g[as.integer(names(m))] <- as.integer(m)
+  }
 
   stan_data <- list(
     n_loc            = n_loc,
@@ -1185,6 +1218,12 @@ sample_spatial_process_stan <- function(y_prev,
     C_pos            = intensity_data,
     C_pos_int        = as.integer(intensity_data),
     pos_grp          = grp$pos_grp,
+    ex_C             = as.integer(grp$ex_y),
+    ex_hi            = grp$ex_hi,
+    pg_start         = grp$pg_start,
+    pg_n             = grp$pg_n,
+    yr_g             = yr_g,
+    win_tol          = 1e-8,
     D_mat            = as.matrix(dist(coords)),
     log_k            = log_k_val,    # replaces scalar k
     omega1           = omega1_val,   # = 0 when vary_k = FALSE
