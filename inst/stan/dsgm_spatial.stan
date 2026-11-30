@@ -8,25 +8,31 @@
 //
 // Model:
 //   W_j(x_i) | S(x_i) ~ NegBin(mu(x_i), omega_i)
-//     log mu(x_i) = eta_fixed[i] + S[ID_coords[i]]
-//     mu(x_i)     = exp(eta_fixed[i] + S[ID_coords[i]]) * mda_impact[i]
+//     mu(x_i) = exp(eta_fixed + S(x_i)) * mda_impact
 //
 //   Aggregation parameter (controlled by vary_k):
 //     vary_k = 0:  omega_i = exp(log_k)                          [constant]
-//     vary_k = 1:  log(omega_i) = log_k + omega1 * log(mu_W[i]) [varies with burden]
+//     vary_k = 1:  log(omega_i) = log_k + omega1 * log(mu_W)      [varies with burden]
 //
-//   Y_ij | W_j(x_i) ~ Poisson((rho / v[i]) * W_j(x_i))
-//   Y_ij is the raw egg count and v[i] a known standardisation factor
-//   (v = 1 recovers the original model; rho is then per sample).
+//   Egg layer (controlled by egg_overdisp):
+//     egg_overdisp = 0:  Y | W ~ Poisson((rho / v) W)
+//     egg_overdisp = 1:  Y | W ~ NB2((rho / v) W, nu)   [Gamma(nu, mean 1) multiplier]
+//   Y is the raw egg count and v a known standardisation factor.
+//   Under egg_overdisp = 1, P(Y = 0) is a finite sum over W up to w_max, with
+//   the remaining tail mass multiplied by the term at w_max + 1 (as in TMB).
 //
 // Intensity likelihood for C | C > 0 (controlled by intensity_family):
 //   0 = Shifted Gamma:           C - 1 ~ Gamma(kappa_C, rate_C)
 //   1 = Shifted NegBin2:         C - 1 ~ NB2(mu_C - 1, phi_C)
 //
+// Observations sharing location, survey time, covariates, offset, standardisation
+// factor and MDA history share mu_W and are collapsed into G groups (built by
+// .sth_obs_groups() in R). Prevalence terms are summed per group; intensity
+// terms are evaluated per positive using its group's quantities. This is exact.
+//
 // Spatial process:
 //   S = sqrt(sigma2) * L * S_raw,   S_raw ~ N(0, I)
 //   R[i,j] = exp(-D_mat[i,j] / phi),  L = cholesky(R)
-//   L is computed once in transformed_data since phi is fixed.
 //
 // All model parameters are FIXED at their theta_0 values and passed as data.
 // Only S_raw is sampled.
@@ -34,52 +40,38 @@
 
 data {
 
-  int<lower=1> n;        // Total number of observations
   int<lower=1> n_loc;    // Number of unique spatial locations
+  int<lower=1> G;        // Number of observation groups
   int<lower=0> n_pos;    // Number of egg-positive observations
-  int<lower=1> p;        // Number of fixed-effect covariates (unused; eta pre-computed)
 
-  // Binary response
-  array[n] int<lower=0, upper=1> y;
+  // Group-level data
+  array[G] int<lower=1, upper=n_loc> grp_loc;   // location of each group
+  vector[G]           eta_g;       // fixed-effects predictor D * beta + offset
+  vector<lower=0>[G]  mda_g;       // MDA decay factor (1.0 = no MDA)
+  vector<lower=0>[G]  std_g;       // standardisation factor v
+  vector<lower=0>[G]  grp_npos;    // number of egg-positives per group
+  vector<lower=0>[G]  grp_nneg;    // number of egg-negatives per group
 
-  // EPG for positive observations
-  vector<lower=1>[n_pos]          C_pos;      // real, used by Gamma branch
-  array[n_pos] int<lower=1>       C_pos_int;  // integer, used by NegBin branch
-
-  // Indices of positive observations (1-indexed, matching y)
-  array[n_pos] int<lower=1, upper=n> pos_idx;
-
-  // Location mapping (1-indexed)
-  array[n] int<lower=1, upper=n_loc> ID_coords;
+  // Positive observations
+  vector<lower=1>[n_pos]              C_pos;      // real, used by Gamma branch
+  array[n_pos] int<lower=1>           C_pos_int;  // integer, used by NegBin branch
+  array[n_pos] int<lower=1, upper=G>  pos_grp;    // group of each positive
 
   // Pairwise distance matrix between unique locations
   matrix[n_loc, n_loc] D_mat;
 
-  // Pre-computed fixed-effects linear predictor: D * beta + offset
-  vector[n] eta_fixed;
-
-  // Pre-computed MDA decay factor per observation (1.0 = no MDA)
-  vector<lower=0>[n] mda_impact;
-
-  // Known standardisation factor per observation (1.0 = none)
-  vector<lower=0>[n] std_factor;
-
   // Fixed parameters at theta_0
-  // log_k  = log of the baseline aggregation parameter (= log(k) when vary_k=0)
-  // omega1 = slope of log(omega) on log(mu_W); set to 0.0 when vary_k=0
   real log_k;
   real omega1;
   real<lower=0> rho;     // Eggs per standardised unit (e.g. EPG) per worm
   real<lower=0> sigma2;  // GP variance
   real<lower=0> phi;     // GP range
+  real<lower=0> nu;      // Egg-output shape (unused when egg_overdisp = 0)
 
-  // Aggregation parameterisation flag
-  // 0 = constant omega (original behaviour)
-  // 1 = omega_i = exp(log_k + omega1 * log(mu_W_i))
   int<lower=0, upper=1> vary_k;
-
-  // Intensity likelihood family: 0 = shifted Gamma, 1 = shifted NegBin2
   int<lower=0, upper=1> intensity_family;
+  int<lower=0, upper=1> egg_overdisp;
+  int<lower=1>          w_max;
 
 }
 
@@ -87,11 +79,13 @@ transformed data {
 
   matrix[n_loc, n_loc] R;
   matrix[n_loc, n_loc] L;
-  vector[n] rho_v;       // detection rate per worm in the sample, rho / v
-  vector[n] c_rho;       // 1 - exp(-rho / v)
-  for (i in 1:n) {
-    rho_v[i] = rho / std_factor[i];
-    c_rho[i] = 1.0 - exp(-rho_v[i]);
+  vector[G] rho_v;       // detection rate per worm in the sample, rho / v
+  vector[G] c_rho;       // 1 - exp(-rho / v)
+  real inv_nu = egg_overdisp == 1 ? 1.0 / nu : 0.0;
+
+  for (g in 1:G) {
+    rho_v[g] = rho / std_g[g];
+    c_rho[g] = 1.0 - exp(-rho_v[g]);
   }
 
   for (i in 1:n_loc) {
@@ -114,24 +108,41 @@ parameters {
 transformed parameters {
 
   vector[n_loc] S;
-  vector[n]     mu_W;
-  vector[n]     k_vec;   // per-observation aggregation parameter
-  vector[n]     pr_pos;
+  vector[G]     mu_g;
+  vector[G]     k_g;
+  vector[G]     pr_g;
 
   S = sqrt(sigma2) * (L * S_raw);
 
-  for (i in 1:n) {
-    mu_W[i] = exp(eta_fixed[i] + S[ID_coords[i]]) * mda_impact[i];
+  for (g in 1:G) {
+    real mu = exp(eta_g[g] + S[grp_loc[g]]) * mda_g[g];
+    real k;
+    real pr;
+    mu_g[g] = mu;
 
-    // Compute per-observation omega
     if (vary_k == 1) {
-      k_vec[i] = exp(log_k + omega1 * log(fmax(mu_W[i], 1e-10)));
+      k = exp(log_k + omega1 * log(fmax(mu, 1e-10)));
     } else {
-      k_vec[i] = exp(log_k);
+      k = exp(log_k);
     }
+    k_g[g] = k;
 
-    real ratio = k_vec[i] / (k_vec[i] + mu_W[i] * c_rho[i]);
-    pr_pos[i]  = fmax(fmin(1.0 - pow(ratio, k_vec[i]), 1.0 - 1e-10), 1e-10);
+    if (egg_overdisp == 1) {
+      real q   = mu / (mu + k);
+      real pw  = pow(k / (k + mu), k);
+      real cum = pw;
+      real p0  = pw;
+      for (w in 1:w_max) {
+        pw  *= (w - 1 + k) / w * q;
+        cum += pw;
+        p0  += pw * pow(1.0 + rho_v[g] * w / nu, -nu);
+      }
+      p0 += fmax(1.0 - cum, 0.0) * pow(1.0 + rho_v[g] * (w_max + 1) / nu, -nu);
+      pr = 1.0 - p0;
+    } else {
+      pr = 1.0 - pow(k / (k + mu * c_rho[g]), k);
+    }
+    pr_g[g] = fmax(fmin(pr, 1.0 - 1e-10), 1e-10);
   }
 
 }
@@ -141,32 +152,28 @@ model {
   // Prior on standardised spatial process
   S_raw ~ std_normal();
 
-  // ----- Prevalence likelihood -----
-  for (i in 1:n) {
-    if (y[i] == 1)
-      target += log(pr_pos[i]);
-    else
-      target += log1m(pr_pos[i]);
-  }
+  // ----- Prevalence likelihood (per group) -----
+  target += dot_product(grp_npos, log(pr_g)) + dot_product(grp_nneg, log1m(pr_g));
 
   // ----- Intensity likelihood (positives only) -----
   for (idx in 1:n_pos) {
-    int  i   = pos_idx[idx];
-    real k_i = k_vec[i];
-    real rv  = rho_v[i];
+    int  g   = pos_grp[idx];
+    real k_i = k_g[g];
+    real rv  = rho_v[g];
+    real mu  = mu_g[g];
+    real pr  = pr_g[g];
 
     // Conditional moments of C | C > 0
-    real mu_C     = (rv * mu_W[i]) / pr_pos[i];
+    real mu_C     = (rv * mu) / pr;
     real sigma2_C = fmax(
-      (rv * mu_W[i] * (1.0 + rv)) / pr_pos[i]
-      + (rv^2 * mu_W[i]^2 / pr_pos[i]) * (1.0/k_i + 1.0 - 1.0/pr_pos[i]),
+      (rv * mu * (1.0 + rv)) / pr
+      + (rv^2 * mu^2 / pr) * (1.0 / k_i + 1.0 - 1.0 / pr)
+      + rv^2 * inv_nu * (mu + mu^2 / k_i + mu^2) / pr,
       1e-6);
 
     if (intensity_family == 0) {
 
-      // ------------------------------------------------------------------
       // Shifted Gamma: C - 1 ~ Gamma(kappa_C, rate_C)
-      // ------------------------------------------------------------------
       real mu_C1   = fmax(mu_C - 1.0, 0.1);
       real kappa_C = fmax(square(mu_C1) / sigma2_C, 1e-6);
       real rate_C  = fmax(mu_C1 / sigma2_C,          1e-6);

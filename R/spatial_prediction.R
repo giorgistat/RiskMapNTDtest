@@ -295,7 +295,8 @@ pred_over_grid <- function(object,
                          rho     = par_hat$rho,
                          sigma2  = par_hat$sigma2,
                          phi     = par_hat$phi,
-                         omega1  = par_hat$omega1 %||% 0.0)
+                         omega1  = par_hat$omega1 %||% 0.0,
+                         nu      = par_hat$nu)
         if (use_mda) {
           par_stan$alpha_W <- par_hat$alpha_W %||% object$fix_alpha_W
           par_stan$gamma_W <- par_hat$gamma_W %||% object$fix_gamma_W
@@ -318,6 +319,8 @@ pred_over_grid <- function(object,
           intensity_family  = if (identical(object$intensity_family, "negbin")) 1L else 0L,
           std_factor        = object$std_factor,
           cov_offset        = object$cov_offset,
+          egg_overdisp      = isTRUE(object$egg_overdisp),
+          w_max             = object$w_max %||% 60L,
           messages          = messages
         )
 
@@ -543,6 +546,10 @@ pred_over_grid <- function(object,
   out$inter_f  <- inter_f
   out$family   <- object$family
   if (is_dsgm) out$vary_k <- isTRUE(object$vary_k)
+  if (is_dsgm) {
+    out$egg_overdisp <- isTRUE(object$egg_overdisp)
+    out$w_max        <- if (!is.null(object$w_max)) object$w_max else 60L
+  }
   # Forward gamma_sens for lf_mdiag so pred_target_grid can read it
   if (is_dsgm && !is.null(object$gamma_sens))
     out$gamma_sens <- object$gamma_sens
@@ -565,7 +572,9 @@ pred_over_grid <- function(object,
 ##' \describe{
 ##'   \item{\code{prevalence}}{Probability of observing at least one egg under
 ##'     a reference protocol with standardisation factor \code{v_ref},
-##'     \eqn{P(Y>0) = 1 - [k/(k + \mu_W(1-e^{-\rho/v_{ref}}))]^k}.}
+##'     \eqn{P(Y>0) = 1 - [k/(k + \mu_W(1-e^{-\rho/v_{ref}}))]^k} for the
+##'     Poisson egg layer, or the corresponding finite sum over the worm burden
+##'     when the model was fitted with \code{egg_overdisp = TRUE}.}
 ##'   \item{\code{worm_burden}}{Expected mean worm burden \eqn{\mu_W = e^{\eta}}.}
 ##'   \item{\code{intensity}}{Mean standardised egg count (e.g. EPG)
 ##'     \eqn{\rho\,\mu_W} (unconditional).}
@@ -712,11 +721,18 @@ pred_target_grid <- function(object,
           array(k_val, dim = dim(mu_W))
       }
 
+      nu_val    <- if (isTRUE(object$egg_overdisp)) object$par_hat$nu else Inf
+      w_max_val <- if (!is.null(object$w_max)) object$w_max else 60L
+
       f_target <- list(
         prevalence = function(lp) {
           mu_W <- exp(lp)
           k_W  <- k_fun(mu_W)
-          1 - (k_W / (k_W + mu_W * c_rho))^k_W
+          if (is.finite(nu_val))
+            .sth_egg_layer(mu_W, k_W, rho_val / v_ref, nu = nu_val,
+                           w_max = w_max_val)$prev
+          else
+            1 - (k_W / (k_W + mu_W * c_rho))^k_W
         },
         intensity   = function(lp) rho_val * exp(lp),   # standardised scale (e.g. EPG)
         worm_burden = function(lp) exp(lp)
@@ -2044,6 +2060,9 @@ assess_pp <- function(object,
               drop_W        = .(fit0$fix_alpha_W),
               decay_W       = .(fit0$fix_gamma_W),
               vary_k        = .(isTRUE(fit0$vary_k)),
+              egg_overdisp  = .(isTRUE(fit0$egg_overdisp)),
+              fix_nu        = .(fit0$fix_nu),
+              w_max         = .(fit0$w_max %||% 60L),
               power_val     = .(fit0$power_val),
               crs           = .(fit0$crs),
               scale_to_km   = .(fit0$scale_to_km),
@@ -2167,11 +2186,12 @@ assess_pp <- function(object,
           v_out <- if (is.null(fit0$std_factor)) 1 else fit0$std_factor[out_id]
           rho_i <- rho_i / v_out
 
-          prev_samples <- 1 - (agg_W / (agg_W + mu_W * (1 - exp(-rho_i))))^agg_W
-
-          mu_C     <- (rho_i * mu_W) / prev_samples
-          sigma2_C <- (rho_i * mu_W * (1 + rho_i)) / prev_samples +
-            (rho_i^2 * mu_W^2 / prev_samples) * (1 / agg_W + 1 - 1 / prev_samples)
+          nu_i <- if (isTRUE(refit_i$egg_overdisp)) coef(refit_i)$nu else Inf
+          el_i <- .sth_egg_layer(mu_W, agg_W, rho_i, nu = nu_i,
+                                 w_max = refit_i$w_max %||% 60L)
+          prev_samples <- el_i$prev
+          mu_C         <- el_i$mu_C
+          sigma2_C     <- el_i$sigma2_C
 
           if (refit_i$intensity_family == "negbin") {
             mu_C1    <- mu_C - 1

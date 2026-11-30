@@ -1,4 +1,10 @@
 ##' @title Construct a unified MDA penalty specification
+##' @param nu_mean,nu_sd Optional log-normal penalty on the egg-output shape
+##'   \eqn{\nu} of the STH model (\code{dsgm(..., egg_overdisp = TRUE)}),
+##'   \eqn{\log\nu \sim N(\code{nu\_mean}, \code{nu\_sd}^2)}. Both are on
+##'   the log scale, as for \code{gamma_mean}: \code{nu_mean = 0} centres the
+##'   penalty at \eqn{\nu = 1}, i.e. a coefficient of variation of egg output
+##'   of 1. Ignored when \eqn{\nu} is fixed through \code{fix_nu}.
 ##' @export
 make_penalty <- function(alpha_a    = NULL,
                          alpha_b    = NULL,
@@ -7,7 +13,9 @@ make_penalty <- function(alpha_a    = NULL,
                          gamma_sd,
                          rho_type   = NULL,
                          rho_mean   = NULL,
-                         rho_sd     = NULL) {
+                         rho_sd     = NULL,
+                         nu_mean    = NULL,
+                         nu_sd      = NULL) {
 
   if (!gamma_type %in% c("lognormal", "normal", "gamma"))
     stop("gamma_type must be 'lognormal', 'normal', or 'gamma'")
@@ -18,6 +26,11 @@ make_penalty <- function(alpha_a    = NULL,
   if (!is.null(rho_type) && (is.null(rho_mean) || is.null(rho_sd)))
     stop("rho_mean and rho_sd must be provided when rho_type is specified")
 
+  if (xor(is.null(nu_mean), is.null(nu_sd)))
+    stop("nu_mean and nu_sd must be provided together")
+  if (!is.null(nu_sd) && nu_sd <= 0)
+    stop("nu_sd must be positive")
+
   list(
     alpha_a = alpha_a,
     alpha_b = alpha_b,
@@ -26,7 +39,9 @@ make_penalty <- function(alpha_a    = NULL,
     gamma_sd     = gamma_sd,
     rho_type     = rho_type,
     rho_mean     = rho_mean,
-    rho_sd       = rho_sd
+    rho_sd       = rho_sd,
+    nu_mean      = nu_mean,
+    nu_sd        = nu_sd
   )
 }
 
@@ -71,6 +86,10 @@ penalty_to_dsgm <- function(p) {
   if (!is.null(p$alpha_a)) {
     out$alpha_param1 <- p$alpha_a
     out$alpha_param2 <- p$alpha_b
+  }
+  if (!is.null(p$nu_mean)) {
+    out$nu_mean <- p$nu_mean
+    out$nu_sd   <- p$nu_sd
   }
   out
 }

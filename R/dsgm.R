@@ -286,15 +286,22 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
                                vary_k = FALSE, omega1_start = 0.5,
                                intensity_family = 0L,
                                std_factor = NULL, cov_offset = NULL,
+                               egg_overdisp = FALSE, fix_nu = NULL,
+                               w_max = 60L,
                                start_pars, messages) {
 
   n <- length(y_prev)
   p <- ncol(D)
   if (is.null(std_factor)) std_factor <- rep(1, n)
   if (is.null(cov_offset)) cov_offset <- rep(0, n)
+  est_nu <- isTRUE(egg_overdisp) && is.null(fix_nu)
 
-  .pen <- function(alpha_W, gamma_W, rho) {
+  .pen <- function(alpha_W, gamma_W, rho, nu = NULL) {
     pen <- 0
+    if (est_nu && !is.null(penalty$nu_mean) && !is.null(penalty$nu_sd)) {
+      d <- log(nu) - penalty$nu_mean
+      pen <- pen + 0.5 * d^2 / penalty$nu_sd^2
+    }
     if (!is.null(penalty)) {
       if (is.null(fix_alpha_W)) {
         if (is.function(penalty$alpha))
@@ -361,6 +368,9 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
     # from the gamma_W slot whenever alpha_W was estimated.
     if (is.null(fix_alpha_W)) { alpha_W <- plogis(par[idx]); idx <- idx + 1 } else alpha_W <- fix_alpha_W
     if (is.null(fix_gamma_W)) { gamma_W <- exp(par[idx]);    idx <- idx + 1 } else gamma_W <- fix_gamma_W
+    # egg-output shape: estimated, fixed, or Inf (Poisson egg layer)
+    nu_val <- if (est_nu) exp(par[idx]) else if (isTRUE(egg_overdisp)) fix_nu else Inf
+    inv_nu <- if (is.finite(nu_val)) 1 / nu_val else 0
     # omega1 slope (only estimated when vary_k = TRUE)
     # omega1 is held at its starting value: without S, mu_W varies only through
     # the MDA effect, so log_k and omega1 lie on a ridge and both diverge.
@@ -378,19 +388,21 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
     }
 
     rho_v <- rho / std_factor            # detection rate per worm in the sample
-    c_rho <- 1 - exp(-rho_v)
-    pr <- pmax(pmin(1 - (k_vec / (k_vec + mu_star * c_rho))^k_vec, 1 - 1e-10), 1e-10)
+    pr_raw <- .sth_egg_layer(mu_star, k_vec, rho_v, nu = nu_val, w_max = w_max)$prev
+    pr <- pmax(pmin(pr_raw, 1 - 1e-10), 1e-10)
 
     ll <- sum(log(1 - pr[y_prev == 0])) + sum(log(pr[y_prev == 1]))
 
     pos    <- which(y_prev == 1)
     mu_pos <- mu_star[pos]; k_pos <- k_vec[pos]; rv_pos <- rho_v[pos]
     # intensity terms mirror src/dsgm_tmb.cpp exactly (same clamps)
-    pr_pos <- pmax(1 - (k_pos / (k_pos + mu_pos * c_rho[pos]))^k_pos, 1e-10)
+    pr_pos <- pmax(pr_raw[pos], 1e-10)
 
     mu_C  <- rv_pos * mu_pos / pr_pos
     s2_C  <- pmax((rv_pos * mu_pos * (1 + rv_pos)) / pr_pos +
-                    (rv_pos^2 * mu_pos^2 / pr_pos) * (1 / k_pos + 1 - 1 / pr_pos), 1e-6)
+                    (rv_pos^2 * mu_pos^2 / pr_pos) * (1 / k_pos + 1 - 1 / pr_pos) +
+                    rv_pos^2 * inv_nu * (mu_pos + mu_pos^2 / k_pos + mu_pos^2) / pr_pos,
+                  1e-6)
     mu_C1 <- pmax(mu_C - 1, 0.1)
 
     if (intensity_family == 0L) {
@@ -410,7 +422,7 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
     }
     ll <- ll + sum(li)
 
-    nll <- -(ll - .pen(alpha_W, gamma_W, rho))
+    nll <- -(ll - .pen(alpha_W, gamma_W, rho, nu_val))
     if (!is.finite(nll) || nll > 1e10) 1e10 else nll
   }
 
@@ -424,6 +436,7 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
   aW0  <- if (!is.null(start_pars$alpha_W)) start_pars$alpha_W else 0.5
   gW0  <- if (!is.null(start_pars$gamma_W)) start_pars$gamma_W else 2.0
   o1_0 <- if (!is.null(start_pars$omega1))  start_pars$omega1  else omega1_start
+  nu0  <- if (!is.null(start_pars$nu))      start_pars$nu      else 1.0
   b0   <- if (!is.null(start_pars$beta)) start_pars$beta else {
     b <- rep(0, p)
     b[1] <- log(max(mean(y_prev) * mean(intensity_data, na.rm = TRUE), 1)) -
@@ -432,6 +445,7 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
   par0 <- c(b0, log(k0), log(rho0))
   if (is.null(fix_alpha_W)) par0 <- c(par0, qlogis(aW0))
   if (is.null(fix_gamma_W)) par0 <- c(par0, log(gW0))
+  if (est_nu)               par0 <- c(par0, log(nu0))
 
   # Box constraints keep weakly identified directions (alpha_W -> 0 makes
   # gamma_W free) at plausible values instead of drifting to +/- infinity.
@@ -440,6 +454,7 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
   up <- c(rep( Inf, p), log(1e3),  log(1e2  * max(std_factor)))
   if (is.null(fix_alpha_W)) { lo <- c(lo, qlogis(0.01)); up <- c(up, qlogis(0.99)) }
   if (is.null(fix_gamma_W)) { lo <- c(lo, log(0.1));     up <- c(up, log(50)) }
+  if (est_nu)               { lo <- c(lo, log(0.05));    up <- c(up, log(100)) }
   par0 <- pmin(pmax(par0, lo + 1e-8), up - 1e-8)
 
   if (messages) message("Optimising simplified model for initial values (STH)...")
@@ -462,6 +477,7 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
   idx <- p + 3
   aW_e <- if (is.null(fix_alpha_W)) { v <- plogis(pe[idx]); idx <- idx + 1; v } else fix_alpha_W
   gW_e <- if (is.null(fix_gamma_W))   { v <- exp(pe[idx]);   idx <- idx + 1; v } else fix_gamma_W
+  nu_e <- if (est_nu) { v <- exp(pe[idx]); idx <- idx + 1; v } else fix_nu
   o1_e <- if (vary_k) o1_0 else 0.0
 
   s2_0  <- if (!is.null(start_pars$sigma2)) start_pars$sigma2 else 1.0
@@ -472,12 +488,14 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
     msg <- sprintf("  k=%.3f  rho=%.3f  alpha_W=%.3f  gamma_W=%.3f  sigma2=%.3f  phi=%.3f",
                    k_e, rho_e, aW_e, gW_e, s2_0, phi_0)
     if (vary_k) msg <- paste0(msg, sprintf("  omega1=%.3f", o1_e))
+    if (isTRUE(egg_overdisp)) msg <- paste0(msg, sprintf("  nu=%.3f", nu_e))
     message(msg)
   }
 
   out <- list(beta = beta_e, k = k_e, rho = rho_e, alpha_W = aW_e, gamma_W = gW_e,
               sigma2 = s2_0, phi = phi_0)
   if (vary_k) out$omega1 <- o1_e
+  if (isTRUE(egg_overdisp)) out$nu <- nu_e
   out
 }
 
@@ -501,6 +519,21 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
 ##'   \eqn{Y \mid W \sim \mathrm{Poisson}((\rho / v) W)}, so that \eqn{\rho}
 ##'   is the mean EPG per worm. The factor acts on egg detection, not on the
 ##'   mean worm burden. \code{NULL} (default) sets \eqn{v = 1}.
+##' @param egg_overdisp Logical (STH model only). If \code{FALSE} (default),
+##'   \eqn{Y \mid W \sim \mathrm{Poisson}((\rho/v) W)}. If \code{TRUE}, egg
+##'   output for a given worm burden has a Gamma(\eqn{\nu}, mean 1)
+##'   multiplier, so that \eqn{Y \mid W \sim NB2((\rho/v) W, \nu)}. This
+##'   represents day-to-day variation in egg shedding and smear sampling, with
+##'   coefficient of variation \eqn{1/\sqrt{\nu}}; \eqn{\nu \to \infty}
+##'   recovers the Poisson egg layer. \eqn{\nu} is estimated, optionally with
+##'   a log-normal penalty set through \code{make_penalty(nu_mean, nu_sd)},
+##'   unless \code{fix_nu} is supplied.
+##' @param fix_nu Optional positive value at which \eqn{\nu} is held fixed
+##'   (STH model only). Supplying it sets \code{egg_overdisp = TRUE}.
+##' @param w_max Truncation point of the sum over the worm burden used for
+##'   \eqn{P(Y = 0)} when \code{egg_overdisp = TRUE}. The tail beyond
+##'   \code{w_max} is bounded by the term at \code{w_max + 1}, which is small
+##'   because hosts with many worms are almost always detected. Default 60.
 ##' @param worm_family Distribution for the latent worm burden (LF model only).
 ##'   \code{"negbin"} (default) = Negative Binomial, with aggregation parameter
 ##'   \eqn{\omega} estimated (or fixed via \code{fix_k}). \code{"poisson"} = the
@@ -527,6 +560,9 @@ dsgm <- function(formula,
                  decay_W          = NULL,
                  vary_k           = FALSE,
                  omega1_start     = 0.5,
+                 egg_overdisp     = FALSE,
+                 fix_nu           = NULL,
+                 w_max            = 60L,
                  crs              = NULL,
                  convert_to_crs   = NULL,
                  scale_to_km      = TRUE,
@@ -547,7 +583,8 @@ dsgm <- function(formula,
                                          tau2    = NULL,
                                          alpha_W = NULL,
                                          gamma_W = NULL,
-                                         omega1  = NULL)) {
+                                         omega1  = NULL,
+                                         nu      = NULL)) {
 
   model            <- match.arg(model)
   intensity_family <- match.arg(intensity_family)
@@ -561,6 +598,22 @@ dsgm <- function(formula,
     warning("vary_k = TRUE is only supported for model = 'sth'. Ignoring.")
     vary_k <- FALSE
   }
+
+  # egg-output overdispersion (nu) only makes sense for the STH model
+  if (!is.null(fix_nu)) {
+    if (length(fix_nu) != 1 || !is.finite(fix_nu) || fix_nu <= 0)
+      stop("'fix_nu' must be a single positive finite value")
+    egg_overdisp <- TRUE
+  }
+  if (isTRUE(egg_overdisp) && model != "sth") {
+    warning("egg_overdisp = TRUE is only supported for model = 'sth'. Ignoring.")
+    egg_overdisp <- FALSE
+    fix_nu       <- NULL
+  }
+  egg_overdisp <- isTRUE(egg_overdisp)
+  w_max <- as.integer(w_max)
+  if (egg_overdisp && (length(w_max) != 1 || is.na(w_max) || w_max < 1))
+    stop("'w_max' must be a positive integer")
 
   # worm_family = 'poisson' only makes sense for the LF model              # <-- NEW
   if (worm_family == "poisson" && model != "lf_mdiag") {                  # <-- NEW
@@ -688,6 +741,9 @@ dsgm <- function(formula,
       msg <- sprintf("STH data: %d observations, %d (%.1f%%) egg-positive [intensity: %s]",
                      n, n_pos, 100 * n_pos / n, intensity_family)
       if (vary_k) msg <- paste0(msg, "  [omega ~ mu_W]")
+      if (egg_overdisp)
+        msg <- paste0(msg, if (is.null(fix_nu)) "  [egg layer: NB2, nu estimated]"
+                      else sprintf("  [egg layer: NB2, nu fixed at %g]", fix_nu))
       if (std_name != "NULL")
         msg <- paste0(msg, sprintf("  [std_factor: %s, range %g-%g]", std_name,
                                    min(std_vals), max(std_vals)))
@@ -716,8 +772,21 @@ dsgm <- function(formula,
         intensity_family  = intensity_family_int,
         std_factor        = std_vals,
         cov_offset        = cov_offset,
+        egg_overdisp      = egg_overdisp,
+        fix_nu            = fix_nu,
+        w_max             = w_max,
         start_pars        = start_pars,
         messages          = messages)
+    }
+    # nu at theta_0: fixed value, else par0 (e.g. a previous fit), else start
+    if (egg_overdisp) {
+      if (!is.null(fix_nu)) {
+        par0$nu <- fix_nu
+      } else if (is.null(par0$nu) || !is.finite(par0$nu)) {
+        par0$nu <- if (!is.null(start_pars$nu)) start_pars$nu else 1.0
+      }
+    } else {
+      par0$nu <- NULL
     }
     req  <- c("beta", "k", "rho", "sigma2", "phi")
     if (is.null(fix_alpha_W)) req <- c(req, "alpha_W")
@@ -742,6 +811,8 @@ dsgm <- function(formula,
       mda_times         = mda_times,
       par               = par0,
       vary_k            = vary_k,
+      egg_overdisp      = egg_overdisp,
+      w_max             = w_max,
       n_samples         = n_samples,
       n_warmup          = n_warmup,
       n_chains          = n_chains,
@@ -755,10 +826,15 @@ dsgm <- function(formula,
       messages          = messages)
 
     if (messages) message("\n=== Fitting via TMB-MCML (STH) ===")
-    if(vary_k) {
-      message("\n * Varying aggregation parameter as a function of worm burden")
-    } else {
-      message("\n * Constant aggregation parameter")
+    if (messages) {
+      if (vary_k) {
+        message("\n * Varying aggregation parameter as a function of worm burden")
+      } else {
+        message("\n * Constant aggregation parameter")
+      }
+      if (egg_overdisp)
+        message(if (is.null(fix_nu)) " * Egg-output overdispersion: nu estimated"
+                else sprintf(" * Egg-output overdispersion: nu fixed at %g", fix_nu))
     }
     fit <- dsgm_fit_tmb(
       model             = "sth",
@@ -782,6 +858,9 @@ dsgm <- function(formula,
       std_factor        = std_vals,
       vary_k            = vary_k,
       omega1_start      = if (!is.null(par0$omega1)) par0$omega1 else omega1_start,
+      egg_overdisp      = egg_overdisp,
+      fix_nu            = fix_nu,
+      w_max             = w_max,
       use_hessian_refinement = TRUE,
       messages          = messages)
 
@@ -789,6 +868,9 @@ dsgm <- function(formula,
       family            = "intprev",
       intensity_family  = intensity_family,
       vary_k            = vary_k,
+      egg_overdisp      = egg_overdisp,
+      fix_nu            = fix_nu,
+      w_max             = w_max,
       prevalence_data   = y_prev,
       intensity_data    = intensity_data,
       egg_counts        = egg_counts,
@@ -993,6 +1075,8 @@ dsgm <- function(formula,
 ##' @param intensity_family Integer; 0 = shifted Gamma (default), 1 = shifted NegBin2 (C - 1 ~ NB2).
 ##' @param std_factor Numeric vector of known standardisation factors (length n); NULL = 1.
 ##' @param cov_offset Numeric offset on log(mu_W) (length n); NULL = 0.
+##' @param egg_overdisp Logical; if TRUE the egg layer is NB2 with shape par$nu.
+##' @param w_max Truncation of the sum over W for P(Y = 0) (egg_overdisp only).
 ##' @keywords internal
 sample_spatial_process_stan <- function(y_prev,
                                         intensity_data,
@@ -1013,16 +1097,24 @@ sample_spatial_process_stan <- function(y_prev,
                                         vary_k           = FALSE,
                                         std_factor       = NULL,
                                         cov_offset       = NULL,
+                                        egg_overdisp     = FALSE,
+                                        w_max            = 60L,
                                         backend          = NULL,
                                         messages         = TRUE) {
 
   n       <- length(y_prev)
   if (is.null(std_factor)) std_factor <- rep(1, n)
   if (is.null(cov_offset)) cov_offset <- rep(0, n)
+  if (is.null(survey_times_data)) survey_times_data <- rep(0, n)
+  if (is.null(int_mat)) int_mat <- matrix(0, nrow = n, ncol = 1)
   n_loc   <- nrow(coords)
   p       <- ncol(D)
   pos_idx <- which(y_prev == 1)
   n_pos   <- length(pos_idx)
+  egg_overdisp <- isTRUE(egg_overdisp)
+  nu_val  <- if (egg_overdisp) par$nu else 1.0
+  if (egg_overdisp && (is.null(nu_val) || !is.finite(nu_val) || nu_val <= 0))
+    stop("egg_overdisp = TRUE requires a positive finite par$nu")
 
   mda_impact <- compute_mda_effect(survey_times_data, mda_times, int_mat,
                                    par$alpha_W, par$gamma_W, kappa = 1)
@@ -1033,27 +1125,42 @@ sample_spatial_process_stan <- function(y_prev,
   log_k_val  <- log(par$k)
   omega1_val <- if (vary_k && !is.null(par$omega1)) par$omega1 else 0.0
 
+  # Collapse observations sharing mu_W into groups (exact; as in the TMB fit)
+  grp     <- .sth_obs_groups(y_prev         = y_prev,
+                             intensity_data = intensity_data,
+                             D              = D,
+                             cov_offset     = cov_offset,
+                             ID_coords      = ID_coords - 1L,
+                             survey_times   = survey_times_data,
+                             int_mat        = int_mat,
+                             std_factor     = std_factor)
+  rep_obs <- grp$grp_rep + 1L
+  eta_all <- as.numeric(D %*% par$beta + cov_offset)               # matches TMB
+
   stan_data <- list(
-    n                = n,
     n_loc            = n_loc,
+    G                = length(rep_obs),
     n_pos            = n_pos,
-    p                = p,
-    y                = y_prev,
+    grp_loc          = as.integer(ID_coords[rep_obs]),
+    eta_g            = eta_all[rep_obs],
+    mda_g            = as.numeric(mda_impact[rep_obs]),
+    std_g            = as.numeric(std_factor[rep_obs]),
+    grp_npos         = grp$grp_npos,
+    grp_nneg         = grp$grp_nneg,
     C_pos            = intensity_data,
     C_pos_int        = as.integer(intensity_data),
-    pos_idx          = pos_idx,
-    ID_coords        = ID_coords,
+    pos_grp          = grp$pos_grp,
     D_mat            = as.matrix(dist(coords)),
-    eta_fixed        = as.numeric(D %*% par$beta + cov_offset),  # matches TMB
-    mda_impact       = mda_impact,
-    std_factor       = as.numeric(std_factor),
     log_k            = log_k_val,    # replaces scalar k
     omega1           = omega1_val,   # = 0 when vary_k = FALSE
     rho              = par$rho,
     sigma2           = par$sigma2,
     phi              = par$phi,
+    nu               = nu_val,
     vary_k           = as.integer(vary_k),
-    intensity_family = as.integer(intensity_family)
+    intensity_family = as.integer(intensity_family),
+    egg_overdisp     = as.integer(egg_overdisp),
+    w_max            = as.integer(w_max)
   )
 
   mod     <- get_stan_model(model = "sth", backend = backend, messages = messages)
@@ -1061,10 +1168,11 @@ sample_spatial_process_stan <- function(y_prev,
 
   if (messages)
     message(sprintf(
-      "Sampling %d iter (%d warmup), %d chain(s) [sth, family=%s, vary_k=%s]...",
+      "Sampling %d iter (%d warmup), %d chain(s) [sth, family=%s, vary_k=%s, %d groups%s]...",
       n_samples + n_warmup, n_warmup, n_chains,
       ifelse(intensity_family == 0L, "shifted Gamma", "shifted NegBin2"),
-      ifelse(vary_k, "TRUE", "FALSE")))
+      ifelse(vary_k, "TRUE", "FALSE"), length(rep_obs),
+      if (egg_overdisp) sprintf(", nu=%.3g", nu_val) else ""))
 
   fit       <- .run_stan(mod$model, backend, stan_data,
                          n_samples, n_warmup, n_chains, n_cores,

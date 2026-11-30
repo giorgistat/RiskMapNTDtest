@@ -17,7 +17,17 @@
 //
 //   omega1 is a free, unpenalised regression slope — well-identified from data.
 //
-//   Y_ij | W_j(x_i) ~ Poisson((rho / v_ij) * W_j(x_i))
+//   Y_ij | W_j(x_i) ~ Poisson((rho / v_ij) * W_j(x_i))          [egg_overdisp = 0]
+//   Y_ij | W_j(x_i) ~ NB2((rho / v_ij) * W_j(x_i), nu)          [egg_overdisp = 1]
+//
+//   egg_overdisp = 1 adds a Gamma(nu, mean 1) multiplier on egg output for a
+//   given worm burden (day-to-day shedding, smear sampling), with CV 1/sqrt(nu).
+//   nu -> Inf recovers the Poisson model. Under egg_overdisp = 1,
+//     P(Y = 0) = sum_w P(W = w) (1 + (rho/v) w / nu)^(-nu)
+//   is evaluated as a finite sum up to w_max; the remaining tail mass is
+//   multiplied by the term at w_max + 1, an upper bound since the term
+//   decreases in w. nu is estimated (optionally with a log-normal penalty) or
+//   fixed through the TMB map.
 //
 //   Y_ij is the RAW egg count and v_ij a known standardisation factor (e.g.
 //   24 for one Kato-Katz smear, 12 for two), so that rho is the mean number
@@ -128,6 +138,15 @@ Type objective_function<Type>::operator() ()
   // Aggregation flag: 0 = constant omega, 1 = omega varies with mu_W
   DATA_INTEGER(vary_k);
 
+  // Egg-output overdispersion: 0 = Poisson egg layer, 1 = NB2 with shape nu
+  DATA_INTEGER(egg_overdisp);
+  DATA_INTEGER(w_max);               // truncation of the sum over W for P(Y = 0)
+
+  // Nu penalty (log-normal: log(nu) ~ N(nu_param1, nu_param2^2))
+  DATA_INTEGER(use_nu_penalty);
+  DATA_SCALAR(nu_param1);
+  DATA_SCALAR(nu_param2);
+
   // ===========================================================================
   // PARAMETERS
   // ===========================================================================
@@ -140,6 +159,7 @@ Type objective_function<Type>::operator() ()
   PARAMETER(log_sigma2);
   PARAMETER(log_phi);
   PARAMETER(omega1);      // slope of log(omega) on log(mu_W); fixed at 0 when vary_k=0
+  PARAMETER(log_nu);      // log shape of the egg-output multiplier; mapped out when egg_overdisp=0
 
   const Type k       = exp(log_k);
   const Type rho     = exp(log_rho);
@@ -147,6 +167,8 @@ Type objective_function<Type>::operator() ()
   const Type gamma_W = exp(log_gamma);
   const Type sigma2  = exp(log_sigma2);
   const Type phi     = exp(log_phi);
+  const Type nu      = exp(log_nu);
+  const Type inv_nu  = (egg_overdisp == 1) ? Type(1.0) / nu : Type(0.0);
 
   int n         = y_prev.size();
   int n_samples = S_samples.rows();
@@ -241,8 +263,26 @@ Type objective_function<Type>::operator() ()
       Type k_i  = (vary_k == 1) ?
         exp(log_k + omega1 * log(mu_W + Type(1e-10))) : k;
 
-      Type ratio = k_i / (k_i + mu_W * crho_g(g));
-      Type pr_r  = Type(1.0) - pow(ratio, k_i);
+      Type pr_r;
+      if (egg_overdisp == 1) {
+        // P(Y = 0) = sum_w NB(w; mu_W, k_i) (1 + rho_v w / nu)^(-nu)
+        Type q   = mu_W / (mu_W + k_i);
+        Type pw  = pow(k_i / (k_i + mu_W), k_i);    // P(W = 0)
+        Type cum = pw;
+        Type p0  = pw;
+        for (int w = 1; w <= w_max; w++) {
+          pw  *= (Type(w - 1) + k_i) / Type(w) * q;
+          cum += pw;
+          p0  += pw * pow(Type(1.0) + rho_g(g) * Type(w) / nu, -nu);
+        }
+        Type tail = Type(1.0) - cum;
+        tail = CppAD::CondExpLt(tail, Type(0.0), Type(0.0), tail);
+        p0  += tail * pow(Type(1.0) + rho_g(g) * Type(w_max + 1) / nu, -nu);
+        pr_r = Type(1.0) - p0;
+      } else {
+        Type ratio = k_i / (k_i + mu_W * crho_g(g));
+        pr_r = Type(1.0) - pow(ratio, k_i);
+      }
       mu_g(g) = mu_W; k_g(g) = k_i; praw_g(g) = pr_r;
 
       Type pr = CppAD::CondExpLt(pr_r, Type(1e-10),             Type(1e-10),             pr_r);
@@ -264,6 +304,9 @@ Type objective_function<Type>::operator() ()
       Type sigma2_C = (rv * mu_i * (Type(1.0) + rv)) / pr_i
         + (rv * rv * mu_i * mu_i / pr_i)
         * (Type(1.0)/k_i + Type(1.0) - Type(1.0)/pr_i);
+      // extra egg-output variance: E[(rv W)^2] / nu, zero when egg_overdisp = 0
+      sigma2_C += rv * rv * inv_nu
+        * (mu_i + mu_i * mu_i / k_i + mu_i * mu_i) / pr_i;
       sigma2_C = CppAD::CondExpLt(sigma2_C, Type(1e-6), Type(1e-6), sigma2_C);
 
       if (intensity_family == 0) {
@@ -331,7 +374,7 @@ Type objective_function<Type>::operator() ()
   Type mc_loglik  = log(ef.mean()) + max_lf;
 
   // ===========================================================================
-  // PENALTIES  (alpha_W, gamma_W, rho only — omega1 is free)
+  // PENALTIES  (alpha_W, gamma_W, rho, nu — omega1 is free)
   // ===========================================================================
 
   Type penalty = Type(0.0);
@@ -372,6 +415,11 @@ Type objective_function<Type>::operator() ()
     }
   }
 
+  if (use_nu_penalty == 1) {
+    Type d = log_nu - nu_param1;
+    penalty += Type(0.5) * d * d / (nu_param2 * nu_param2);
+  }
+
   Type nll = -(mc_loglik - penalty);
 
   ADREPORT(k);
@@ -381,6 +429,7 @@ Type objective_function<Type>::operator() ()
   ADREPORT(sigma2);
   ADREPORT(phi);
   ADREPORT(omega1);
+  ADREPORT(nu);
 
   return nll;
 }
