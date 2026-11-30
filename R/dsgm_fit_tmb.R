@@ -163,7 +163,7 @@ convert_penalty_to_tmb <- function(penalty) {
 ##'
 ##' @param vary_k Logical. STH only — see \code{dsgm()}.
 ##' @param omega1_start Starting value for \eqn{\omega_1} when \code{vary_k = TRUE}.
-##' @param intensity_family Integer; 0 = shifted Gamma, 1 = shifted NegBin2 (C - 1 ~ NB2) (STH only).
+##' @param intensity_family Integer; 0 = shifted Gamma, 1 = shifted NegBin2 (C - 1 ~ NB2), 2 = exact (STH only).
 ##' @param worm_family Integer; 0 = Negative Binomial, 1 = Poisson (LF only).
 ##'   Passed straight through to \code{.dsgm_fit_tmb_lf_mdiag()}; ignored for
 ##'   \code{model = "sth"}.

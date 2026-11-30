@@ -1,4 +1,5 @@
 #include <TMB.hpp>
+#include <vector>
 
 // =============================================================================
 // dsgm_tmb.cpp
@@ -38,6 +39,15 @@
 // Intensity likelihood for C | C > 0 (controlled by intensity_family):
 //   0 = Shifted Gamma:           C - 1 ~ Gamma(kappa_C, theta_C)
 //   1 = Shifted NegBin2:         C - 1 ~ NB2(mu_C - 1, phi_C)
+//   2 = Exact:                   P(C = c) = sum_{w=1}^{w_max} P(W = w) f(c | w),
+//                                f = NB2((rho/v) w, nu) or Poisson((rho/v) w)
+//   Families 0 and 1 are moment-matched approximations. Family 2 is the
+//   model's own distribution of a positive count, truncated at w_max. Each
+//   positive then contributes log P(C = c) and negatives log P(C = 0), so the
+//   two parts share one distribution. f(c | w) does not depend on S, so it is
+//   computed once per positive; per sample, the sum over w for all positives
+//   of a group is one atomic::matmul of F (n_h x w_max) with the P(W = w)
+//   values of all samples (w_max x n_samples).
 //
 // MDA effect (exponential decay):
 //   MDA_effect(i) = prod_{m: t_i > u_m} [1 - alpha_W * cov_m * exp(-(t_i-u_m)/gamma_W)]
@@ -109,6 +119,9 @@ Type objective_function<Type>::operator() ()
   DATA_VECTOR(pgrp_sumlogy);   // sum of log(max(C-1,0)+1e-10) [Gamma]
   DATA_VECTOR(lg_c);           // C - 1 for positives with C - 1 != 0
   DATA_IVECTOR(lg_pg);         // their positive-group index (0-based)
+  DATA_VECTOR(ex_y);           // positive counts ordered by positive-group [exact]
+  DATA_IVECTOR(ex_start);      // first index in ex_y of each positive-group [exact]
+  DATA_IVECTOR(ex_n);          // number of positives of each positive-group  [exact]
 
   // Alpha penalty
   DATA_INTEGER(use_alpha_penalty);
@@ -132,7 +145,7 @@ Type objective_function<Type>::operator() ()
   DATA_INTEGER(compute_denominator_only);
   DATA_VECTOR(log_denominator_vals);
 
-  // Intensity likelihood family: 0 = shifted Gamma, 1 = shifted NegBin2
+  // Intensity likelihood family: 0 = shifted Gamma, 1 = shifted NegBin2, 2 = exact
   DATA_INTEGER(intensity_family);
 
   // Aggregation flag: 0 = constant omega, 1 = omega varies with mu_W
@@ -246,12 +259,61 @@ Type objective_function<Type>::operator() ()
   }
 
   // ===========================================================================
+  // EGG-LAYER TERMS THAT DO NOT DEPEND ON S
+  // ===========================================================================
+
+  const bool exact  = (intensity_family == 2);
+  const bool use_pw = (egg_overdisp == 1) || exact;   // P(W = w) needed per sample
+
+  // P(Y = 0 | W = w) = (1 + rho_v w / nu)^(-nu), w = 0..w_max+1  [egg_overdisp]
+  matrix<Type> hz(G, w_max + 2);
+  if (egg_overdisp == 1) {
+    for (int g = 0; g < G; g++)
+      for (int w = 0; w <= w_max + 1; w++)
+        hz(g, w) = pow(Type(1.0) + rho_g(g) * Type(w) / nu, -nu);
+  }
+
+  // Exact family: F_h(j, w-1) = P(Y = c_j | W = w) for the positives of
+  // positive-group h, and storage for P(W = w) of each sample
+  vector<int> h_of_g(G);
+  h_of_g.fill(-1);
+  for (int h = 0; h < Gp; h++) h_of_g(pgrp(h)) = h;
+
+  std::vector< matrix<Type> > F_h, PW_h;
+  if (exact) {
+    F_h.resize(Gp);
+    PW_h.resize(Gp);
+    for (int h = 0; h < Gp; h++) {
+      int  g  = pgrp(h);
+      Type rv = rho_g(g);
+      F_h[h].resize(ex_n(h), w_max);
+      PW_h[h].resize(w_max, n_samples);
+      for (int j = 0; j < ex_n(h); j++) {
+        Type c   = ex_y(ex_start(h) + j);
+        Type lgc = lgamma(c + Type(1.0));
+        for (int w = 1; w <= w_max; w++) {
+          Type m = rv * Type(w);
+          Type lf;
+          if (egg_overdisp == 1) {
+            lf = lgamma(c + nu) - lgamma(nu) - lgc
+               + nu * (log_nu - log(nu + m)) + c * (log(m) - log(nu + m));
+          } else {
+            lf = -m + c * log(m) - lgc;
+          }
+          F_h[h](j, w - 1) = exp(lf);
+        }
+      }
+    }
+  }
+
+  // ===========================================================================
   // MONTE CARLO LOOP
   // ===========================================================================
 
   vector<Type> log_f_vals(n_samples);
   vector<Type> mu_g(G), k_g(G), praw_g(G);
   vector<Type> phiC_h(Gp);
+  vector<Type> pwv(w_max + 1);
 
   for (int s = 0; s < n_samples; s++) {
 
@@ -263,21 +325,26 @@ Type objective_function<Type>::operator() ()
       Type k_i  = (vary_k == 1) ?
         exp(log_k + omega1 * log(mu_W + Type(1e-10))) : k;
 
+      // P(W = w), w = 0..w_max, by the NB recursion
+      Type cum = Type(0.0);
+      if (use_pw) {
+        Type q = mu_W / (mu_W + k_i);
+        pwv(0) = pow(k_i / (k_i + mu_W), k_i);
+        cum    = pwv(0);
+        for (int w = 1; w <= w_max; w++) {
+          pwv(w) = pwv(w - 1) * (Type(w - 1) + k_i) / Type(w) * q;
+          cum   += pwv(w);
+        }
+      }
+
       Type pr_r;
       if (egg_overdisp == 1) {
         // P(Y = 0) = sum_w NB(w; mu_W, k_i) (1 + rho_v w / nu)^(-nu)
-        Type q   = mu_W / (mu_W + k_i);
-        Type pw  = pow(k_i / (k_i + mu_W), k_i);    // P(W = 0)
-        Type cum = pw;
-        Type p0  = pw;
-        for (int w = 1; w <= w_max; w++) {
-          pw  *= (Type(w - 1) + k_i) / Type(w) * q;
-          cum += pw;
-          p0  += pw * pow(Type(1.0) + rho_g(g) * Type(w) / nu, -nu);
-        }
+        Type p0 = Type(0.0);
+        for (int w = 0; w <= w_max; w++) p0 += pwv(w) * hz(g, w);
         Type tail = Type(1.0) - cum;
         tail = CppAD::CondExpLt(tail, Type(0.0), Type(0.0), tail);
-        p0  += tail * pow(Type(1.0) + rho_g(g) * Type(w_max + 1) / nu, -nu);
+        p0  += tail * hz(g, w_max + 1);
         pr_r = Type(1.0) - p0;
       } else {
         Type ratio = k_i / (k_i + mu_W * crho_g(g));
@@ -288,12 +355,18 @@ Type objective_function<Type>::operator() ()
       Type pr = CppAD::CondExpLt(pr_r, Type(1e-10),             Type(1e-10),             pr_r);
       pr      = CppAD::CondExpGt(pr,   Type(1.0) - Type(1e-10), Type(1.0) - Type(1e-10), pr);
 
-      if (grp_npos(g) > Type(0.5)) ll += grp_npos(g) * log(pr);
+      // exact family: positives enter through log P(C = c) below, not log(pr)
+      if (!exact && grp_npos(g) > Type(0.5)) ll += grp_npos(g) * log(pr);
       if (grp_nneg(g) > Type(0.5)) ll += grp_nneg(g) * log(Type(1.0) - pr);
+
+      if (exact && h_of_g(g) >= 0) {
+        int h = h_of_g(g);
+        for (int w = 1; w <= w_max; w++) PW_h[h](w - 1, s) = pwv(w);
+      }
     }
 
-    // ----- Intensity likelihood (per positive-group) -----
-    for (int h = 0; h < Gp; h++) {
+    // ----- Intensity likelihood (per positive-group, approximate families) -----
+    for (int h = 0; h < Gp && !exact; h++) {
       int  g    = pgrp(h);
       Type mu_i = mu_g(g);
       Type k_i  = k_g(g);
@@ -347,7 +420,7 @@ Type objective_function<Type>::operator() ()
     }
 
     // ----- NegBin per-positive term lgamma(c + phi_C), c = C - 1 != 0 -----
-    if (intensity_family != 0) {
+    if (intensity_family == 1) {
       for (int j = 0; j < n_lg; j++)
         ll += lgamma(lg_c(j) + phiC_h(lg_pg(j)));
     }
@@ -355,10 +428,23 @@ Type objective_function<Type>::operator() ()
     // ----- GP prior (quad(s) precomputed above) -----
     Type log_prior = -Type(0.5) * (log_prior_const + quad(s) / sigma2);
 
-    Type log_num  = ll + log_prior;
-    log_f_vals(s) = compute_denominator_only ?
-    log_num : log_num - log_denominator_vals(s);
+    log_f_vals(s) = ll + log_prior;
   }
+
+  // ----- Exact family: log P(C = c) for every positive and sample -----
+  if (exact) {
+    for (int h = 0; h < Gp; h++) {
+      matrix<Type> L = atomic::matmul(F_h[h], PW_h[h]);   // n_h x n_samples
+      for (int s = 0; s < n_samples; s++) {
+        for (int j = 0; j < ex_n(h); j++) {
+          Type Ljs = CppAD::CondExpLt(L(j, s), Type(1e-300), Type(1e-300), L(j, s));
+          log_f_vals(s) += log(Ljs);
+        }
+      }
+    }
+  }
+
+  if (!compute_denominator_only) log_f_vals -= log_denominator_vals;
 
   if (compute_denominator_only) {
     REPORT(log_f_vals);

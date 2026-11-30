@@ -410,7 +410,11 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
                   1e-6)
     mu_C1 <- pmax(mu_C - 1, 0.1)
 
-    if (intensity_family == 0L) {
+    if (intensity_family == 2L) {
+      # Exact: log P(C = c | C > 0) by the finite sum over W
+      li <- .sth_pos_lpmf(intensity_data, mu_pos, k_pos, rv_pos,
+                          nu = nu_val, w_max = w_max)
+    } else if (intensity_family == 0L) {
       # Shifted Gamma: C - 1 ~ Gamma. The old dgamma() call returned +/-Inf
       # whenever C = 1 (C - 1 = 0), which was then set to -1e10 and made the
       # whole objective flat at 1e10.
@@ -515,7 +519,11 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
 ##' @param omega1_start Starting value for \eqn{\omega_1} when \code{vary_k = TRUE}.
 ##'   Default is 0.5, consistent with estimates from Kenya hookworm survey data.
 ##' @param intensity_family Distribution for C | C > 0 (STH model only).
-##'   \code{"gamma"} (default) = shifted Gamma; \code{"negbin"} = shifted NegBin2 (C - 1 ~ NB2).
+##'   \code{"gamma"} (default) = shifted Gamma; \code{"negbin"} = shifted
+##'   NegBin2 (C - 1 ~ NB2); both are moment-matched approximations.
+##'   \code{"exact"} uses the model's own distribution of the count,
+##'   \eqn{P(C = c) = \sum_{w=1}^{w_{max}} P(W = w) P(C = c \mid W = w)},
+##'   with the egg layer set by \code{egg_overdisp}.
 ##' @param std_factor Optional name of a column in \code{data} (STH model only)
 ##'   holding a known, strictly positive standardisation factor \eqn{v_{ij}}
 ##'   that converts the raw count in the response into a standard unit, e.g.
@@ -535,10 +543,14 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
 ##'   unless \code{fix_nu} is supplied.
 ##' @param fix_nu Optional positive value at which \eqn{\nu} is held fixed
 ##'   (STH model only). Supplying it sets \code{egg_overdisp = TRUE}.
-##' @param w_max Truncation point of the sum over the worm burden used for
-##'   \eqn{P(Y = 0)} when \code{egg_overdisp = TRUE}. The tail beyond
-##'   \code{w_max} is bounded by the term at \code{w_max + 1}, which is small
-##'   because hosts with many worms are almost always detected. Default 60.
+##' @param w_max Truncation point of the sum over the worm burden, used for
+##'   \eqn{P(Y = 0)} when \code{egg_overdisp = TRUE} and for every positive
+##'   count when \code{intensity_family = "exact"}. \code{NULL} (default)
+##'   gives 60, or, for the exact family, a value chosen from the largest
+##'   count and the initial values so that the sum covers the burdens needed
+##'   to produce it (\code{.sth_auto_w_max()}). For \eqn{P(Y = 0)} the tail
+##'   beyond \code{w_max} is bounded by the term at \code{w_max + 1}; for
+##'   positive counts it is dropped.
 ##' @param worm_family Distribution for the latent worm burden (LF model only).
 ##'   \code{"negbin"} (default) = Negative Binomial, with aggregation parameter
 ##'   \eqn{\omega} estimated (or fixed via \code{fix_k}). \code{"poisson"} = the
@@ -550,7 +562,7 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
 dsgm <- function(formula,
                  data,
                  model            = c("sth", "lf_mdiag"),
-                 intensity_family = c("gamma", "negbin"),
+                 intensity_family = c("gamma", "negbin", "exact"),
                  worm_family      = c("negbin", "poisson"),   # <-- NEW
                  time             = NULL,
                  mda_times        = NULL,
@@ -567,7 +579,7 @@ dsgm <- function(formula,
                  omega1_start     = 0.5,
                  egg_overdisp     = FALSE,
                  fix_nu           = NULL,
-                 w_max            = 60L,
+                 w_max            = NULL,
                  crs              = NULL,
                  convert_to_crs   = NULL,
                  scale_to_km      = TRUE,
@@ -593,7 +605,8 @@ dsgm <- function(formula,
 
   model            <- match.arg(model)
   intensity_family <- match.arg(intensity_family)
-  intensity_family_int <- if (intensity_family == "gamma") 0L else 1L
+  intensity_family_int <- match(intensity_family, c("gamma", "negbin", "exact")) - 1L
+  exact_int <- intensity_family == "exact"
 
   worm_family     <- match.arg(worm_family)                       # <-- NEW
   worm_family_int <- if (worm_family == "negbin") 0L else 1L      # <-- NEW
@@ -616,9 +629,16 @@ dsgm <- function(formula,
     fix_nu       <- NULL
   }
   egg_overdisp <- isTRUE(egg_overdisp)
-  w_max <- as.integer(w_max)
-  if (egg_overdisp && (length(w_max) != 1 || is.na(w_max) || w_max < 1))
-    stop("'w_max' must be a positive integer")
+  # w_max = NULL: 60, or chosen from the data and initial values for the
+  # exact intensity family (see .sth_auto_w_max())
+  auto_w_max <- is.null(w_max)
+  if (!auto_w_max) {
+    w_max <- as.integer(w_max)
+    if (length(w_max) != 1 || is.na(w_max) || w_max < 1)
+      stop("'w_max' must be a positive integer")
+  } else {
+    w_max <- 60L
+  }
 
   # worm_family = 'poisson' only makes sense for the LF model              # <-- NEW
   if (worm_family == "poisson" && model != "lf_mdiag") {                  # <-- NEW
@@ -779,9 +799,19 @@ dsgm <- function(formula,
         cov_offset        = cov_offset,
         egg_overdisp      = egg_overdisp,
         fix_nu            = fix_nu,
-        w_max             = w_max,
+        w_max             = if (auto_w_max && exact_int) 200L else w_max,
         start_pars        = start_pars,
         messages          = messages)
+    }
+    if (auto_w_max && exact_int) {
+      # largest plausible mean burden: fixed effects at theta_0 plus 2 SD of S
+      eta_max <- max(as.numeric(D %*% par0$beta + cov_offset)) + 2 * sqrt(par0$sigma2)
+      mu_max  <- exp(eta_max)
+      k_max   <- if (vary_k) par0$k * mu_max^(if (!is.null(par0$omega1)) par0$omega1 else omega1_start) else par0$k
+      w_max   <- .sth_auto_w_max(y_max = max(intensity_data),
+                                 r_min = par0$rho / max(std_vals),
+                                 mu_max = mu_max, k_at_mu_max = k_max)
+      if (messages) message(sprintf("  w_max set to %d for the exact intensity likelihood", w_max))
     }
     # nu at theta_0: fixed value, else par0 (e.g. a previous fit), else start
     if (egg_overdisp) {
@@ -1077,7 +1107,7 @@ dsgm <- function(formula,
 ##'   the per-observation aggregation parameter is computed as
 ##'   exp(log_k + omega1 * log(mu_W[i])). Must match the vary_k setting used
 ##'   in dsgm_fit_tmb().
-##' @param intensity_family Integer; 0 = shifted Gamma (default), 1 = shifted NegBin2 (C - 1 ~ NB2).
+##' @param intensity_family Integer; 0 = shifted Gamma (default), 1 = shifted NegBin2 (C - 1 ~ NB2), 2 = exact.
 ##' @param std_factor Numeric vector of known standardisation factors (length n); NULL = 1.
 ##' @param cov_offset Numeric offset on log(mu_W) (length n); NULL = 0.
 ##' @param egg_overdisp Logical; if TRUE the egg layer is NB2 with shape par$nu.
@@ -1175,7 +1205,7 @@ sample_spatial_process_stan <- function(y_prev,
     message(sprintf(
       "Sampling %d iter (%d warmup), %d chain(s) [sth, family=%s, vary_k=%s, %d groups%s]...",
       n_samples + n_warmup, n_warmup, n_chains,
-      ifelse(intensity_family == 0L, "shifted Gamma", "shifted NegBin2"),
+      c("shifted Gamma", "shifted NegBin2", "exact")[intensity_family + 1L],
       ifelse(vary_k, "TRUE", "FALSE"), length(rep_obs),
       if (egg_overdisp) sprintf(", nu=%.3g", nu_val) else ""))
 
