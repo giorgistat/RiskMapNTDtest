@@ -24,6 +24,10 @@
 // Intensity likelihood for C | C > 0 (controlled by intensity_family):
 //   0 = Shifted Gamma:           C - 1 ~ Gamma(kappa_C, rate_C)
 //   1 = Shifted NegBin2:         C - 1 ~ NB2(mu_C - 1, phi_C)
+//   2 = Exact:   P(C = c) = sum_{w=1}^{w_max} P(W = w) f(c | w), with
+//                f the NB2((rho/v) w, nu) or Poisson((rho/v) w) pmf. Positives
+//                contribute log P(C = c), negatives log P(C = 0).
+//                log f(c | w) is fixed data here and computed once.
 //
 // Observations sharing location, survey time, covariates, offset, standardisation
 // factor and MDA history share mu_W and are collapsed into G groups (built by
@@ -69,7 +73,7 @@ data {
   real<lower=0> nu;      // Egg-output shape (unused when egg_overdisp = 0)
 
   int<lower=0, upper=1> vary_k;
-  int<lower=0, upper=1> intensity_family;
+  int<lower=0, upper=2> intensity_family;
   int<lower=0, upper=1> egg_overdisp;
   int<lower=1>          w_max;
 
@@ -82,10 +86,29 @@ transformed data {
   vector[G] rho_v;       // detection rate per worm in the sample, rho / v
   vector[G] c_rho;       // 1 - exp(-rho / v)
   real inv_nu = egg_overdisp == 1 ? 1.0 / nu : 0.0;
+  matrix[G, w_max + 2] hz;           // P(Y = 0 | W = w), w = 0..w_max+1
+  matrix[intensity_family == 2 ? n_pos : 0, w_max] lF;   // log P(C = c | W = w)
 
   for (g in 1:G) {
     rho_v[g] = rho / std_g[g];
     c_rho[g] = 1.0 - exp(-rho_v[g]);
+  }
+
+  for (g in 1:G)
+    for (w in 0:(w_max + 1))
+      hz[g, w + 1] = egg_overdisp == 1 ? pow(1.0 + rho_v[g] * w / nu, -nu)
+                                       : exp(-rho_v[g] * w);
+
+  if (intensity_family == 2) {
+    for (idx in 1:n_pos) {
+      real rv = rho_v[pos_grp[idx]];
+      for (w in 1:w_max) {
+        if (egg_overdisp == 1)
+          lF[idx, w] = neg_binomial_2_lpmf(C_pos_int[idx] | rv * w, nu);
+        else
+          lF[idx, w] = poisson_lpmf(C_pos_int[idx] | rv * w);
+      }
+    }
   }
 
   for (i in 1:n_loc) {
@@ -135,9 +158,9 @@ transformed parameters {
       for (w in 1:w_max) {
         pw  *= (w - 1 + k) / w * q;
         cum += pw;
-        p0  += pw * pow(1.0 + rho_v[g] * w / nu, -nu);
+        p0  += pw * hz[g, w + 1];
       }
-      p0 += fmax(1.0 - cum, 0.0) * pow(1.0 + rho_v[g] * (w_max + 1) / nu, -nu);
+      p0 += fmax(1.0 - cum, 0.0) * hz[g, w_max + 2];
       pr = 1.0 - p0;
     } else {
       pr = 1.0 - pow(k / (k + mu * c_rho[g]), k);
@@ -151,6 +174,29 @@ model {
 
   // Prior on standardised spatial process
   S_raw ~ std_normal();
+
+  // ----- Exact family: log P(C = c) per positive -----
+  if (intensity_family == 2) {
+    target += dot_product(grp_nneg, log1m(pr_g));
+    {
+      // log P(W = w), w = 1..w_max, for groups holding positives
+      array[G] vector[w_max] lpw;
+      for (g in 1:G) {
+        if (grp_npos[g] > 0.5) {
+          real k  = k_g[g];
+          real mu = mu_g[g];
+          real lq = log(mu) - log(mu + k);
+          real l  = k * (log(k) - log(k + mu));
+          for (w in 1:w_max) {
+            l += log((w - 1 + k) / w) + lq;
+            lpw[g][w] = l;
+          }
+        }
+      }
+      for (idx in 1:n_pos)
+        target += log_sum_exp(lpw[pos_grp[idx]] + lF[idx]');
+    }
+  } else {
 
   // ----- Prevalence likelihood (per group) -----
   target += dot_product(grp_npos, log(pr_g)) + dot_product(grp_nneg, log1m(pr_g));
@@ -187,6 +233,8 @@ model {
       real phi_C    = fmax(square(mu_C1) / denom_nb, 1e-4);
       target += neg_binomial_2_lpmf(C_pos_int[idx] - 1 | mu_C1, phi_C);
     }
+  }
+
   }
 
 }

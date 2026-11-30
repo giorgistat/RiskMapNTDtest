@@ -316,7 +316,8 @@ pred_over_grid <- function(object,
           n_warmup          = n_warmup_stan,
           n_chains          = n_chains_stan,
           n_cores           = n_cores_stan,
-          intensity_family  = if (identical(object$intensity_family, "negbin")) 1L else 0L,
+          intensity_family  = match(object$intensity_family %||% "gamma",
+                                    c("gamma", "negbin", "exact")) - 1L,
           std_factor        = object$std_factor,
           cov_offset        = object$cov_offset,
           egg_overdisp      = isTRUE(object$egg_overdisp),
@@ -2193,7 +2194,7 @@ assess_pp <- function(object,
           mu_C         <- el_i$mu_C
           sigma2_C     <- el_i$sigma2_C
 
-          if (refit_i$intensity_family == "negbin") {
+          if (refit_i$intensity_family %in% c("negbin", "exact")) {
             mu_C1    <- mu_C - 1
             denom_nb <- sigma2_C - mu_C1
             phi_C    <- mu_C1^2 / denom_nb
@@ -2304,7 +2305,13 @@ assess_pp <- function(object,
             y_samp  <- stats::rpois(n_draw, lambda)
             support <- 0:max(max(y_samp), y_i[j], stats::qpois(0.999, mean(lambda)))
           } else if (sth_flag) {
-            if(refit_i$intensity_family=="negbin") {
+            if (refit_i$intensity_family == "exact") {
+              ## draws from the exact model: W ~ NB(mu_W, agg), Y | W
+              agg_j  <- if (length(agg_W) == 1) agg_W else agg_W[j, ]
+              rho_j  <- if (length(rho_i) == 1) rho_i else rho_i[j]
+              y_samp <- .sth_rsim(mu_W[j, ], agg_j, rho_j, nu = nu_i)
+              support <- 0:max(max(y_samp), y_i[j])
+            } else if(refit_i$intensity_family=="negbin") {
               ## proper Bernoulli gate + aligned shifted-NB draws
               y_samp <- integer(n_draw)
               y_ind  <- stats::rbinom(n_draw, size = 1, prob = prev_samples[j, ])
@@ -2352,7 +2359,12 @@ assess_pp <- function(object,
 
           ## (2) AnPIT conditional on Y > 0, using the shifted-NB (positive) predictive only
           if (get_AnPIT && y_i[j] > 0) {
-            y_cond    <- MASS::rnegbin(n_draw, mu = mu_C1[j, ], theta = phi_C[j, ]) + 1
+            y_cond <- if (refit_i$intensity_family == "exact") {
+              .sth_rpos(mu_W[j, ], if (length(agg_W) == 1) agg_W else agg_W[j, ],
+                        if (length(rho_i) == 1) rho_i else rho_i[j], nu = nu_i)
+            } else {
+              MASS::rnegbin(n_draw, mu = mu_C1[j, ], theta = phi_C[j, ]) + 1
+            }
             supp_cond <- 0:max(max(y_cond), y_i[j])
             pk_cond   <- tabulate(y_cond + 1, nbins = length(supp_cond)) / n_draw
             Fk_cond   <- cumsum(pk_cond)

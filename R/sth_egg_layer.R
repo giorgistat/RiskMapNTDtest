@@ -53,3 +53,83 @@
 
   list(prev = prev, mu_C = mu_C, sigma2_C = sigma2_C)
 }
+
+##' Exact distribution of a positive STH egg count
+##'
+##' \code{.sth_pos_lpmf()} returns \eqn{\log P(Y = y \mid Y > 0)} under
+##' \eqn{W \sim NB(\mu, k)} and \eqn{Y \mid W \sim NB2(r W, \nu)} (Poisson
+##' when \code{nu = Inf}), with the sum over \eqn{W} truncated at
+##' \code{w_max} as in \code{src/dsgm_tmb.cpp} (\code{intensity_family = 2}).
+##' All arguments are vectors of the same length (or length one).
+##'
+##' @param y Positive egg counts.
+##' @inheritParams .sth_egg_layer
+##' @return A numeric vector of log-probabilities.
+##' @keywords internal
+.sth_pos_lpmf <- function(y, mu, k, r, nu = Inf, w_max = 60L) {
+  n  <- max(length(y), length(mu), length(k), length(r))
+  y  <- rep_len(y, n); mu <- rep_len(mu, n); k <- rep_len(k, n); r <- rep_len(r, n)
+  w  <- seq_len(w_max)
+  W  <- rep(w, each = n)                                     # n x w_max, column-major
+  lpw <- matrix(stats::dnbinom(W, size = rep(k, w_max), mu = rep(mu, w_max), log = TRUE), n)
+  m   <- r * W
+  lF  <- if (is.null(nu) || !is.finite(nu))
+    matrix(stats::dpois(rep(y, w_max), m, log = TRUE), n)
+  else
+    matrix(stats::dnbinom(rep(y, w_max), size = nu, mu = m, log = TRUE), n)
+  A  <- lpw + lF
+  mx <- apply(A, 1, max)
+  lj <- mx + log(rowSums(exp(A - mx)))                      # log P(Y = y)
+  lj - log(.sth_egg_layer(mu, k, r, nu = nu, w_max = w_max)$prev)
+}
+
+##' Simulate STH egg counts from the exact model
+##'
+##' \code{.sth_rsim()} draws \eqn{Y} and \code{.sth_rpos()} draws \eqn{Y} given
+##' \eqn{Y > 0}, one value per element of \code{mu}. \code{.sth_rpos()} draws
+##' \eqn{W} from its distribution given \eqn{W \ge 1} by inversion and redraws
+##' only the elements with \eqn{Y = 0}.
+##' @inheritParams .sth_egg_layer
+##' @noRd
+.sth_ry_given_w <- function(w, r, nu) {
+  m <- r * w
+  if (is.null(nu) || !is.finite(nu)) stats::rpois(length(m), m)
+  else stats::rnbinom(length(m), size = nu, mu = m)
+}
+
+##' @noRd
+.sth_rsim <- function(mu, k, r, nu = Inf) {
+  n <- length(mu); k <- rep_len(k, n); r <- rep_len(r, n)
+  .sth_ry_given_w(stats::rnbinom(n, size = k, mu = mu), r, nu)
+}
+
+##' @noRd
+.sth_rpos <- function(mu, k, r, nu = Inf, max_iter = 1000L) {
+  n <- length(mu); k <- rep_len(k, n); r <- rep_len(r, n)
+  y <- integer(n); todo <- seq_len(n)
+  p0 <- stats::dnbinom(0, size = k, mu = mu)
+  for (it in seq_len(max_iter)) {
+    if (!length(todo)) break
+    u <- stats::runif(length(todo), p0[todo], 1)
+    w <- pmax(stats::qnbinom(u, size = k[todo], mu = mu[todo]), 1)
+    yt <- .sth_ry_given_w(w, r[todo], nu)
+    y[todo] <- yt
+    todo <- todo[yt == 0]
+  }
+  if (length(todo)) y[todo] <- 1L
+  y
+}
+
+##' Choose the truncation point of the sum over the worm burden
+##'
+##' Returns the smallest \code{w_max} (at least \code{w_min}) such that (i)
+##' \eqn{P(W > w_{max}) < tol} at the largest fitted mean burden and (ii)
+##' \code{w_max} is at least \code{mult} times the number of worms needed on
+##' average to produce the largest observed count.
+##' @keywords internal
+.sth_auto_w_max <- function(y_max, r_min, mu_max, k_at_mu_max,
+                            w_min = 60L, mult = 3, tol = 1e-8, cap = 5000L) {
+  w1 <- ceiling(mult * y_max / r_min)
+  w2 <- stats::qnbinom(1 - tol, size = k_at_mu_max, mu = mu_max)
+  as.integer(min(max(w_min, w1, w2), cap))
+}
