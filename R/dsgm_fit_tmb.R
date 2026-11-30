@@ -121,9 +121,13 @@ convert_penalty_to_tmb <- function(penalty) {
   if (!is.null(penalty$rho_type)) {
     tmb_penalty$use_rho_penalty <- 1
     if (penalty$rho_type == "gamma") {
+      # Gamma with mean rho_mean and sd rho_sd (natural scale) -> shape, rate;
+      # explicit rho_shape / rho_rate take precedence if supplied
       tmb_penalty$rho_penalty_type <- 1
-      tmb_penalty$rho_param1       <- penalty$rho_shape
-      tmb_penalty$rho_param2       <- penalty$rho_rate
+      tmb_penalty$rho_param1 <- if (!is.null(penalty$rho_shape)) penalty$rho_shape
+                                else (penalty$rho_mean / penalty$rho_sd)^2
+      tmb_penalty$rho_param2 <- if (!is.null(penalty$rho_rate)) penalty$rho_rate
+                                else penalty$rho_mean / penalty$rho_sd^2
     } else if (penalty$rho_type == "normal") {
       tmb_penalty$rho_penalty_type <- 2
       tmb_penalty$rho_param1       <- penalty$rho_mean

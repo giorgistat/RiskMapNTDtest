@@ -1,4 +1,13 @@
 ##' @title Construct a unified MDA penalty specification
+##' @param rho_type,rho_mean,rho_sd Optional penalty on \eqn{\rho}, the mean
+##'   number of eggs per standardised unit (e.g. EPG) per worm in the STH
+##'   model (\eqn{\alpha} in the paper), to help separate it from the
+##'   intercept of the mean worm burden. \code{"lognormal"} (recommended):
+##'   \eqn{\log\rho \sim N(\code{rho\_mean}, \code{rho\_sd}^2)}, with
+##'   \code{rho_mean} on the log scale, e.g. \code{log(30)}. \code{"normal"}:
+##'   \eqn{\rho \sim N(\code{rho\_mean}, \code{rho\_sd}^2)}. \code{"gamma"}:
+##'   a Gamma density with mean \code{rho_mean} and standard deviation
+##'   \code{rho_sd}, both on the natural scale.
 ##' @param nu_mean,nu_sd Optional log-normal penalty on the egg-output shape
 ##'   \eqn{\nu} of the STH model (\code{dsgm(..., egg_overdisp = TRUE)}),
 ##'   \eqn{\log\nu \sim N(\code{nu\_mean}, \code{nu\_sd}^2)}. Both are on
@@ -90,6 +99,11 @@ penalty_to_dsgm <- function(p) {
   if (!is.null(p$nu_mean)) {
     out$nu_mean <- p$nu_mean
     out$nu_sd   <- p$nu_sd
+  }
+  if (!is.null(p$rho_type)) {
+    out$rho_type <- p$rho_type
+    out$rho_mean <- p$rho_mean
+    out$rho_sd   <- p$rho_sd
   }
   out
 }
