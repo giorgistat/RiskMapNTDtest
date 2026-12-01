@@ -173,6 +173,7 @@ convert_penalty_to_tmb <- function(penalty) {
 ##' @param w_max Truncation of the sum over \eqn{W} in \eqn{P(Y = 0)} (STH only).
 ##' @param pos_hi Upper limit of the sum over \eqn{W} for each positive count
 ##'   (exact family, STH only); \code{NULL} = \code{w_max} for all.
+##' @param mating,p_f Mated-female egg production (exact family); see \code{dsgm()}.
 ##' @param auto_windows Logical (exact family). If \code{TRUE}, the limits of
 ##'   the sums over \eqn{W} are reset per observation group from the samples
 ##'   of \eqn{S}: the worm-burden tail length of a group is taken at three
@@ -214,6 +215,8 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
                          w_max             = 60L,
                          pos_hi            = NULL,
                          auto_windows      = FALSE,
+                         mating            = FALSE,
+                         p_f               = 0.5,
                          use_hessian_refinement = TRUE,
                          messages          = TRUE) {
 
@@ -377,6 +380,8 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
       egg_overdisp             = as.integer(isTRUE(egg_overdisp)),
       w_max                    = as.integer(max(w0_g)),
       w0_g                     = as.integer(w0_g),
+      mating                   = as.integer(isTRUE(mating)),
+      p_f                      = p_f,
       use_nu_penalty           = as.integer(tmb_penalty$use_nu_penalty),
       nu_param1                = tmb_penalty$nu_param1,
       nu_param2                = tmb_penalty$nu_param2

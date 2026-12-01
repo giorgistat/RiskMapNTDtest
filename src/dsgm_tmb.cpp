@@ -77,35 +77,65 @@
 
 // =============================================================================
 // Atomic nbmix: for one observation group, all MC samples at once,
-//   y(j, s) = sum_{w=0}^{W} C(j, w) P(W = w; mu_s, k_s),   W ~ NB(mu_s, k_s).
-// Input  x = [B, W, m, mu_1..mu_B, k_1..k_B, C (m x (W+1), row-major)].
-// Output y (m x B, row-major). Row j of C holds P(Y = c_j | W = w) for a
-// positive, or P(Y = 0 | W = w) minus its value at the truncation point for
-// the zero row. The derivatives are analytic:
-//   d log P(W = w) / d mu = k / (mu + k) (w / mu - 1)
-//   d log P(W = w) / d k  = sum_{i=1}^{w} 1 / (i - 1 + k) - w / (mu + k)
-//                           + log(k / (mu + k)) + mu / (mu + k)
-// so the tape stores one node per group instead of O(W x B) nodes.
+//   y(0, s) = sum_w C(0, w) P1_s(w) - f sum_w z2(w) P2_s(w)
+//   y(j, s) = sum_w C(j, w) {P1_s(w) - f P2_s(w)},   j >= 1,
+// with P1_s(w) = NB(w; mu_s, k_s), P2_s(w) = p_f^w NB(w; mu_s / p_f, k_s) and
+// f = 1 with mating (P1 - P2 is then the distribution of mated females,
+// w >= 1), f = 0 without.
+// Input  x = [B, W, m, f, p_f, mu_1..mu_B, k_1..k_B, C (m x (W+1), row-major),
+//             z2 (W+1)]. Output y (m x B, row-major).
+// Row 0 holds the P(Y = 0) coefficients; rows j >= 1 hold P(Y = c_j | W = w).
+// Probabilities follow from P(w+1) = P(w) (w + k) / (w + 1) q, and the
+// derivatives are analytic. For a negative binomial with mean m and size k,
+//   d log P(w) / d m = k / (m + k) (w / m - 1)
+//   d log P(w) / d k = sum_{i=1}^{w} 1 / (i - 1 + k) - w / (m + k)
+//                      + log(k / (m + k)) + m / (m + k),
+// and P2 uses m = mu / p_f (so d / d mu carries a factor 1 / p_f).
+// The tape holds one node per group instead of O(W x B) nodes, and the
+// O(m x W x B) loop runs once whether or not mating is modelled.
 // =============================================================================
+template<class T>
+void nb_seq(T m, T k, int W, std::vector<T>& P, T scale) {
+  // P(w) = scale^w NB(w; m, k), w = 0..W
+  T lp0 = k * (log(k) - log(m + k));
+  T r   = m / (m + k) * scale;
+  if (lp0 < T(-600)) {                       // start would underflow: log scale
+    T lw = lp0, lr = log(r);
+    for (int w = 0; w <= W; w++) {
+      P[w] = exp(lw);
+      lw += log((T(w) + k) / T(w + 1)) + lr;
+    }
+  } else {
+    T pw = exp(lp0);
+    for (int w = 0; w <= W; w++) {
+      P[w] = pw;
+      pw *= (T(w) + k) / T(w + 1) * r;
+    }
+  }
+}
+
 template<class T>
 void nbmix_fwd(const CppAD::vector<T>& tx, CppAD::vector<T>& ty) {
   const int B = CppAD::Integer(tx[0]);
   const int W = CppAD::Integer(tx[1]);
   const int m = CppAD::Integer(tx[2]);
-  const int o_mu = 3, o_k = 3 + B, o_C = 3 + 2 * B;
-  std::vector<T> pw(W + 1);
+  const bool mate = CppAD::Integer(tx[3]) == 1;
+  const T pf = tx[4];
+  const int o_mu = 5, o_k = 5 + B, o_C = 5 + 2 * B, o_z = o_C + m * (W + 1);
+  std::vector<T> P1(W + 1), P2(W + 1, T(0)), Pt(W + 1);
   for (int s = 0; s < B; s++) {
     T mu = tx[o_mu + s];
     T k  = tx[o_k + s];
-    T lq = log(mu) - log(mu + k);
-    T lw = k * (log(k) - log(mu + k));
-    for (int w = 0; w <= W; w++) {
-      pw[w] = exp(lw);
-      lw += log((T(w) + k) / T(w + 1)) + lq;
-    }
-    for (int j = 0; j < m; j++) {
-      T acc = T(0);
-      for (int w = 0; w <= W; w++) acc += tx[o_C + j * (W + 1) + w] * pw[w];
+    nb_seq(mu, k, W, P1, T(1));
+    if (mate) nb_seq(mu / pf, k, W, P2, pf);
+    for (int w = 0; w <= W; w++) Pt[w] = P1[w] - P2[w];
+    T acc = T(0);
+    for (int w = 0; w <= W; w++) acc += tx[o_C + w] * P1[w] - tx[o_z + w] * P2[w];
+    ty[s] = acc;
+    for (int j = 1; j < m; j++) {
+      const int row = o_C + j * (W + 1);
+      acc = T(0);
+      for (int w = 0; w <= W; w++) acc += tx[row + w] * Pt[w];
       ty[j * B + s] = acc;
     }
   }
@@ -117,32 +147,50 @@ void nbmix_rev(const CppAD::vector<T>& tx, const CppAD::vector<T>& py,
   const int B = CppAD::Integer(tx[0]);
   const int W = CppAD::Integer(tx[1]);
   const int m = CppAD::Integer(tx[2]);
-  const int o_mu = 3, o_k = 3 + B, o_C = 3 + 2 * B;
+  const bool mate = CppAD::Integer(tx[3]) == 1;
+  const T pf = tx[4];
+  const int o_mu = 5, o_k = 5 + B, o_C = 5 + 2 * B, o_z = o_C + m * (W + 1);
   for (size_t i = 0; i < px.size(); i++) px[i] = T(0);
-  std::vector<T> pw(W + 1), dmu(W + 1), dk(W + 1);
+  std::vector<T> P1(W + 1), P2(W + 1, T(0)), a(W + 1);
   for (int s = 0; s < B; s++) {
     T mu = tx[o_mu + s];
     T k  = tx[o_k + s];
-    T lq = log(mu) - log(mu + k);
-    T lw = k * (log(k) - log(mu + k));
-    T a  = k / (mu + k);
-    T c0 = log(k) - log(mu + k) + mu / (mu + k);
-    T H  = T(0);
-    for (int w = 0; w <= W; w++) {
-      pw[w]  = exp(lw);
-      dmu[w] = a * (T(w) / mu - T(1));
-      dk[w]  = H - T(w) / (mu + k) + c0;
-      lw += log((T(w) + k) / T(w + 1)) + lq;
-      H  += T(1) / (T(w) + k);
-    }
-    T gmu = T(0), gk = T(0);
-    for (int j = 0; j < m; j++) {
-      T a_js = py[j * B + s];
+    nb_seq(mu, k, W, P1, T(1));
+    if (mate) nb_seq(mu / pf, k, W, P2, pf);
+    // a(w) = sum_{j >= 1} py(j, s) C(j, w); px(C(j, w)) += py(j, s) (P1 - P2)(w)
+    for (int w = 0; w <= W; w++) a[w] = T(0);
+    for (int j = 1; j < m; j++) {
+      const T pj = py[j * B + s];
+      const int row = o_C + j * (W + 1);
       for (int w = 0; w <= W; w++) {
-        T t = tx[o_C + j * (W + 1) + w] * pw[w];
-        gmu += a_js * t * dmu[w];
-        gk  += a_js * t * dk[w];
-        px[o_C + j * (W + 1) + w] += a_js * pw[w];
+        a[w] += pj * tx[row + w];
+        px[row + w] += pj * (P1[w] - P2[w]);
+      }
+    }
+    const T p0 = py[s];
+    for (int w = 0; w <= W; w++) {
+      px[o_C + w] += p0 * P1[w];
+      px[o_z + w] -= p0 * P2[w];
+    }
+    // derivatives with respect to mu and k
+    T gmu = T(0), gk = T(0);
+    {
+      T aa = k / (mu + k), c0 = log(k) - log(mu + k) + mu / (mu + k), H = T(0);
+      for (int w = 0; w <= W; w++) {
+        T t = (a[w] + p0 * tx[o_C + w]) * P1[w];
+        gmu += t * aa * (T(w) / mu - T(1));
+        gk  += t * (H - T(w) / (mu + k) + c0);
+        H   += T(1) / (T(w) + k);
+      }
+    }
+    if (mate) {
+      T m2 = mu / pf;
+      T aa = k / (m2 + k), c0 = log(k) - log(m2 + k) + m2 / (m2 + k), H = T(0);
+      for (int w = 0; w <= W; w++) {
+        T t = (a[w] + p0 * tx[o_z + w]) * P2[w];
+        gmu -= t * aa * (T(w) / m2 - T(1)) / pf;
+        gk  -= t * (H - T(w) / (m2 + k) + c0);
+        H   += T(1) / (T(w) + k);
       }
     }
     px[o_mu + s] = gmu;
@@ -242,6 +290,8 @@ Type objective_function<Type>::operator() ()
   DATA_INTEGER(egg_overdisp);
   DATA_INTEGER(w_max);               // largest truncation of the sum over W for P(Y = 0)
   DATA_IVECTOR(w0_g);                // truncation for P(Y = 0) in each group (<= w_max)
+  DATA_INTEGER(mating);              // 1 = eggs from mated females only (exact family)
+  DATA_SCALAR(p_f);                  // probability that a worm is female (mating = 1)
 
   // Nu penalty (log-normal: log(nu) ~ N(nu_param1, nu_param2^2))
   DATA_INTEGER(use_nu_penalty);
@@ -376,12 +426,17 @@ Type objective_function<Type>::operator() ()
 
   vector<int> W_g(G);            // largest w in the sums of each group
   for (int g = 0; g < G; g++) W_g(g) = w0_g(g);
-  std::vector< vector<Type> > Cg;
+  // With mating, P(W~ = w) = NB(w; mu, k) - p_f^w NB(w; mu / p_f, k), w >= 1:
+  // positive rows use C with this difference, and for the zero row
+  //   P(Y = 0) = sum_w NB(w; mu, k) hz(w) + sum_{w >= 1} p_f^w NB(w; mu / p_f, k) (1 - hz(w)),
+  // so nbmix receives z2(w) = -(1 - hz(w)) (Cg2) as the second zero-row coefficient.
+  std::vector< vector<Type> > Cg, Cg2;
   if (exact) {
     for (int h = 0; h < Gp; h++)
       for (int j = 0; j < ex_n(h); j++)
         W_g(pgrp(h)) = std::max(W_g(pgrp(h)), ex_hi(ex_start(h) + j));
     Cg.resize(G);
+    if (mating == 1) Cg2.resize(G);
     for (int g = 0; g < G; g++) {
       int h  = h_of_g(g);
       int nh = (h >= 0) ? ex_n(h) : 0;
@@ -406,6 +461,12 @@ Type objective_function<Type>::operator() ()
           }
           Cg[g]((1 + j) * Wc + w) = exp(lf);
         }
+      }
+      if (mating == 1) {
+        // zero row: P(Y = 0) gains + sum_{w >= 1} P2(w) (1 - hz(w)); nbmix subtracts z2
+        Cg2[g].resize(Wc);
+        Cg2[g].setZero();
+        for (int w = 1; w <= w0; w++) Cg2[g](w) = -(Type(1.0) - hz(g, w));
       }
     }
   }
@@ -539,13 +600,17 @@ Type objective_function<Type>::operator() ()
       int h  = h_of_g(g);
       int nh = (h >= 0) ? ex_n(h) : 0;
       int Wc = W_g(g) + 1;
-      CppAD::vector<Type> x(3 + 2 * n_samples + (1 + nh) * Wc);
+      const int o_C = 5 + 2 * n_samples;
+      CppAD::vector<Type> x(o_C + (2 + nh) * Wc);
       x[0] = Type(n_samples); x[1] = Type(W_g(g)); x[2] = Type(1 + nh);
+      x[3] = Type(mating == 1 ? 1 : 0); x[4] = p_f;
       for (int s = 0; s < n_samples; s++) {
-        x[3 + s]             = MU(g, s);
-        x[3 + n_samples + s] = KK(g, s);
+        x[5 + s]             = MU(g, s);
+        x[5 + n_samples + s] = KK(g, s);
       }
-      for (int i = 0; i < (1 + nh) * Wc; i++) x[3 + 2 * n_samples + i] = Cg[g](i);
+      for (int i = 0; i < (1 + nh) * Wc; i++) x[o_C + i] = Cg[g](i);
+      for (int w = 0; w < Wc; w++)
+        x[o_C + (1 + nh) * Wc + w] = (mating == 1) ? Cg2[g](w) : Type(0.0);
       CppAD::vector<Type> yv = nbmix(x);
       Type hz_end = hz(g, w0_g(g) + 1);
       for (int s = 0; s < n_samples; s++) {

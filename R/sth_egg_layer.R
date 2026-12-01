@@ -22,11 +22,44 @@
 ##' @param r Mean number of eggs per worm in the sample examined, \eqn{\rho / v}.
 ##' @param nu Shape of the egg-output multiplier; \code{Inf} gives the Poisson layer.
 ##' @param w_max Truncation point of the sum over \eqn{W} (finite \code{nu} only).
+##' @param mating Logical. If \code{TRUE}, eggs come from mated females only:
+##'   \eqn{W} is the number of females, \eqn{W^* \sim NB(\mu / p_f, k)} the
+##'   total and a host's females are mated if it harbours at least one male.
+##' @param p_f Probability that a worm is female (\code{mating = TRUE}).
 ##' @return A list with \code{prev} (\eqn{P(Y > 0)}), \code{mu_C}
 ##'   (\eqn{E[Y \mid Y > 0]}) and \code{sigma2_C} (\eqn{Var[Y \mid Y > 0]}),
 ##'   each with the dimensions of \code{mu}. No clamping is applied.
 ##' @keywords internal
-.sth_egg_layer <- function(mu, k, r, nu = Inf, w_max = 60L) {
+.sth_egg_layer <- function(mu, k, r, nu = Inf, w_max = 60L,
+                           mating = FALSE, p_f = 0.5) {
+
+  if (isTRUE(mating)) {
+    # Mated females: P(W~ = w) = NB(w; mu, k) - p_f^w NB(w; mu / p_f, k), w >= 1
+    if (is.null(nu) || !is.finite(nu)) {
+      eta  <- 1 + (1 - p_f) * mu / (p_f * k)
+      prev <- 1 - eta^(-k) - (k / (k + mu * (1 - exp(-r))))^k +
+        (k / (k + mu * (1 / p_f - exp(-r))))^k
+    } else {
+      hz  <- function(w) (1 + r * w / nu)^(-nu)
+      q1  <- mu / (mu + k)
+      mu2 <- mu / p_f
+      q2  <- mu2 / (mu2 + k) * p_f
+      p1  <- (k / (k + mu))^k                 # P(W = 0)
+      p2  <- (k / (k + mu2))^k                # p_f^0 NB(0; mu / p_f, k)
+      cum <- p1
+      p0  <- p1
+      for (w in seq_len(w_max)) {
+        p1  <- p1 * (w - 1 + k) / w * q1
+        p2  <- p2 * (w - 1 + k) / w * q2
+        cum <- cum + p1
+        p0  <- p0 + p1 * hz(w) + p2 * (1 - hz(w))
+      }
+      p0   <- p0 + pmax(1 - cum, 0) * hz(w_max + 1)
+      prev <- 1 - p0
+    }
+    return(list(prev = prev, mu_C = r * .sth_mated_mean(mu, k, p_f) / prev,
+                sigma2_C = NA_real_))
+  }
 
   if (is.null(nu) || !is.finite(nu)) {
     prev   <- 1 - (k / (k + mu * (1 - exp(-r))))^k
@@ -54,6 +87,18 @@
   list(prev = prev, mu_C = mu_C, sigma2_C = sigma2_C)
 }
 
+##' Mean number of mated female worms
+##'
+##' \eqn{E(\tilde W) = \mu \{1 - \eta^{-(k+1)}\}}, with
+##' \eqn{\eta = 1 + (1 - p_f)\mu / (p_f k)}, when each host's females are
+##' mated if it harbours at least one male (\eqn{W^* \sim NB(\mu / p_f, k)},
+##' \eqn{W \mid W^* \sim Bin(W^*, p_f)}).
+##' @keywords internal
+.sth_mated_mean <- function(mu, k, p_f = 0.5) {
+  eta <- 1 + (1 - p_f) * mu / (p_f * k)
+  mu * (1 - eta^(-(k + 1)))
+}
+
 ##' Exact distribution of a positive STH egg count
 ##'
 ##' \code{.sth_pos_lpmf()} returns \eqn{\log P(Y = y \mid Y > 0)} under
@@ -66,12 +111,20 @@
 ##' @inheritParams .sth_egg_layer
 ##' @return A numeric vector of log-probabilities.
 ##' @keywords internal
-.sth_pos_lpmf <- function(y, mu, k, r, nu = Inf, w_max = 60L) {
+.sth_pos_lpmf <- function(y, mu, k, r, nu = Inf, w_max = 60L,
+                          mating = FALSE, p_f = 0.5) {
   n  <- max(length(y), length(mu), length(k), length(r))
   y  <- rep_len(y, n); mu <- rep_len(mu, n); k <- rep_len(k, n); r <- rep_len(r, n)
   w  <- seq_len(w_max)
   W  <- rep(w, each = n)                                     # n x w_max, column-major
-  lpw <- matrix(stats::dnbinom(W, size = rep(k, w_max), mu = rep(mu, w_max), log = TRUE), n)
+  if (isTRUE(mating)) {
+    # P(W~ = w) = NB(w; mu, k) - p_f^w NB(w; mu / p_f, k)
+    pw <- stats::dnbinom(W, size = rep(k, w_max), mu = rep(mu, w_max)) -
+      p_f^W * stats::dnbinom(W, size = rep(k, w_max), mu = rep(mu / p_f, w_max))
+    lpw <- matrix(log(pmax(pw, 0)), n)
+  } else {
+    lpw <- matrix(stats::dnbinom(W, size = rep(k, w_max), mu = rep(mu, w_max), log = TRUE), n)
+  }
   m   <- r * W
   lF  <- if (is.null(nu) || !is.finite(nu))
     matrix(stats::dpois(rep(y, w_max), m, log = TRUE), n)
@@ -80,7 +133,8 @@
   A  <- lpw + lF
   mx <- apply(A, 1, max)
   lj <- mx + log(rowSums(exp(A - mx)))                      # log P(Y = y)
-  lj - log(.sth_egg_layer(mu, k, r, nu = nu, w_max = w_max)$prev)
+  lj - log(.sth_egg_layer(mu, k, r, nu = nu, w_max = w_max,
+                         mating = mating, p_f = p_f)$prev)
 }
 
 ##' Simulate STH egg counts from the exact model
@@ -98,15 +152,36 @@
 }
 
 ##' @noRd
-.sth_rsim <- function(mu, k, r, nu = Inf) {
-  n <- length(mu); k <- rep_len(k, n); r <- rep_len(r, n)
-  .sth_ry_given_w(stats::rnbinom(n, size = k, mu = mu), r, nu)
+.sth_rmated <- function(mu, k, p_f) {
+  # W* ~ NB(mu / p_f, k), W | W* ~ Bin(W*, p_f); females mated if a male is present
+  n  <- length(mu)
+  ws <- stats::rnbinom(n, size = k, mu = mu / p_f)
+  wf <- stats::rbinom(n, ws, p_f)
+  wf * (ws - wf >= 1)
 }
 
 ##' @noRd
-.sth_rpos <- function(mu, k, r, nu = Inf, max_iter = 1000L) {
+.sth_rsim <- function(mu, k, r, nu = Inf, mating = FALSE, p_f = 0.5) {
+  n <- length(mu); k <- rep_len(k, n); r <- rep_len(r, n)
+  w <- if (isTRUE(mating)) .sth_rmated(mu, k, p_f) else stats::rnbinom(n, size = k, mu = mu)
+  .sth_ry_given_w(w, r, nu)
+}
+
+##' @noRd
+.sth_rpos <- function(mu, k, r, nu = Inf, max_iter = 1000L, mating = FALSE, p_f = 0.5) {
   n <- length(mu); k <- rep_len(k, n); r <- rep_len(r, n)
   y <- integer(n); todo <- seq_len(n)
+  if (isTRUE(mating)) {
+    # rejection: redraw the whole model for the elements still at zero
+    for (it in seq_len(max_iter)) {
+      if (!length(todo)) break
+      yt <- .sth_ry_given_w(.sth_rmated(mu[todo], k[todo], p_f), r[todo], nu)
+      y[todo] <- yt
+      todo <- todo[yt == 0]
+    }
+    if (length(todo)) y[todo] <- 1L
+    return(y)
+  }
   p0 <- stats::dnbinom(0, size = k, mu = mu)
   for (it in seq_len(max_iter)) {
     if (!length(todo)) break

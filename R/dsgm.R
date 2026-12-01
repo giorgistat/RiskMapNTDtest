@@ -287,7 +287,7 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
                                intensity_family = 0L,
                                std_factor = NULL, cov_offset = NULL,
                                egg_overdisp = FALSE, fix_nu = NULL,
-                               w_max = 60L,
+                               w_max = 60L, mating = FALSE, p_f = 0.5,
                                start_pars, messages) {
 
   n <- length(y_prev)
@@ -393,7 +393,8 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
     }
 
     rho_v <- rho / std_factor            # detection rate per worm in the sample
-    pr_raw <- .sth_egg_layer(mu_star, k_vec, rho_v, nu = nu_val, w_max = w_max)$prev
+    pr_raw <- .sth_egg_layer(mu_star, k_vec, rho_v, nu = nu_val, w_max = w_max,
+                             mating = mating, p_f = p_f)$prev
     pr <- pmax(pmin(pr_raw, 1 - 1e-10), 1e-10)
 
     ll <- sum(log(1 - pr[y_prev == 0])) + sum(log(pr[y_prev == 1]))
@@ -413,7 +414,7 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
     if (intensity_family == 2L) {
       # Exact: log P(C = c | C > 0) by the finite sum over W
       li <- .sth_pos_lpmf(intensity_data, mu_pos, k_pos, rv_pos,
-                          nu = nu_val, w_max = w_max)
+                          nu = nu_val, w_max = w_max, mating = mating, p_f = p_f)
     } else if (intensity_family == 0L) {
       # Shifted Gamma: C - 1 ~ Gamma. The old dgamma() call returned +/-Inf
       # whenever C = 1 (C - 1 = 0), which was then set to -1e10 and made the
@@ -552,6 +553,15 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
 ##'   the starting \eqn{\rho} (\code{.sth_windows()}). A number sets every
 ##'   sum to stop there. For \eqn{P(Y = 0)} the tail beyond the limit is
 ##'   bounded by the next term; for positive counts it is dropped.
+##' @param mating Logical (STH, \code{intensity_family = "exact"} only). If
+##'   \code{TRUE}, eggs are produced by mated females only: the worm burden
+##'   of the model is the number of females \eqn{W}, the total is
+##'   \eqn{W^* \sim NB(\mu / p_f, \omega)}, and a host's females are mated
+##'   if it harbours at least one male, so that
+##'   \eqn{P(\tilde W = w) = NB(w; \mu, \omega) - p_f^w NB(w; \mu / p_f, \omega)}.
+##'   Default \code{FALSE}.
+##' @param p_f Probability that a worm is female (default 0.5), used when
+##'   \code{mating = TRUE}.
 ##' @param worm_family Distribution for the latent worm burden (LF model only).
 ##'   \code{"negbin"} (default) = Negative Binomial, with aggregation parameter
 ##'   \eqn{\omega} estimated (or fixed via \code{fix_k}). \code{"poisson"} = the
@@ -581,6 +591,8 @@ dsgm <- function(formula,
                  egg_overdisp     = FALSE,
                  fix_nu           = NULL,
                  w_max            = NULL,
+                 mating           = FALSE,
+                 p_f              = 0.5,
                  crs              = NULL,
                  convert_to_crs   = NULL,
                  scale_to_km      = TRUE,
@@ -630,6 +642,15 @@ dsgm <- function(formula,
     fix_nu       <- NULL
   }
   egg_overdisp <- isTRUE(egg_overdisp)
+  mating <- isTRUE(mating)
+  if (mating) {
+    if (model != "sth")
+      stop("mating = TRUE is currently implemented for model = 'sth' only")
+    if (!identical(intensity_family, "exact"))
+      stop("mating = TRUE requires intensity_family = \"exact\"")
+    if (!is.numeric(p_f) || length(p_f) != 1 || p_f <= 0 || p_f >= 1)
+      stop("'p_f' must be a single number in (0, 1)")
+  }
   # w_max = NULL: 60, or chosen from the data and initial values for the
   # exact intensity family (see .sth_windows())
   auto_w_max <- is.null(w_max)
@@ -801,6 +822,8 @@ dsgm <- function(formula,
         egg_overdisp      = egg_overdisp,
         fix_nu            = fix_nu,
         w_max             = if (auto_w_max && exact_int) 200L else w_max,
+        mating            = mating,
+        p_f               = p_f,
         start_pars        = start_pars,
         messages          = messages)
     }
@@ -859,6 +882,8 @@ dsgm <- function(formula,
       egg_overdisp      = egg_overdisp,
       w_max             = w_max,
       pos_hi            = pos_hi,
+      mating            = mating,
+      p_f               = p_f,
       n_samples         = n_samples,
       n_warmup          = n_warmup,
       n_chains          = n_chains,
@@ -909,6 +934,8 @@ dsgm <- function(formula,
       w_max             = w_max,
       pos_hi            = pos_hi,
       auto_windows      = auto_w_max && exact_int,
+      mating            = mating,
+      p_f               = p_f,
       use_hessian_refinement = TRUE,
       messages          = messages)
 
@@ -927,6 +954,8 @@ dsgm <- function(formula,
       fix_nu            = fix_nu,
       w_max             = w_max,
       pos_hi            = pos_hi,
+      mating            = mating,
+      p_f               = p_f,
       prevalence_data   = y_prev,
       intensity_data    = intensity_data,
       egg_counts        = egg_counts,
@@ -1158,6 +1187,8 @@ sample_spatial_process_stan <- function(y_prev,
                                         egg_overdisp     = FALSE,
                                         w_max            = 60L,
                                         pos_hi           = NULL,
+                                        mating           = FALSE,
+                                        p_f              = 0.5,
                                         backend          = NULL,
                                         messages         = TRUE) {
 
@@ -1224,6 +1255,8 @@ sample_spatial_process_stan <- function(y_prev,
     pg_n             = grp$pg_n,
     yr_g             = yr_g,
     win_tol          = 1e-8,
+    mating           = as.integer(isTRUE(mating)),
+    p_f              = p_f,
     D_mat            = as.matrix(dist(coords)),
     log_k            = log_k_val,    # replaces scalar k
     omega1           = omega1_val,   # = 0 when vary_k = FALSE
