@@ -198,15 +198,14 @@ transformed parameters {
         if (pg_n[g] > 0) Wp = min(W_g[g], yr_g[g] + wt);
       }
       int  Wt  = max(w0, Wp);
-      vector[Wt] pw = exp(lgamma(segment(wseq, 1, Wt) + k) - lgamma(k)
-                          - segment(lgw1, 1, Wt) + lp0
-                          + segment(wseq, 1, Wt) * (log(mu) - log(mu + k)));
+      // log{Gamma(w + k) / (Gamma(k) w!)}, shared by both distributions below
+      vector[Wt] lc = lgamma(segment(wseq, 1, Wt) + k) - lgamma(k) - segment(lgw1, 1, Wt);
+      vector[Wt] pw = exp(lc + lp0 + segment(wseq, 1, Wt) * (log(mu) - log(mu + k)));
       // Mating: P(W~ = w) = pw[w] - pw2[w], pw2[w] = p_f^w NB(w; mu / p_f, k)
       vector[Wt] pw2 = rep_vector(0, Wt);
       if (intensity_family == 2 && mating == 1) {
         real mu2 = mu / p_f;
-        pw2 = exp(lgamma(segment(wseq, 1, Wt) + k) - lgamma(k)
-                  - segment(lgw1, 1, Wt) + k * (log(k) - log(k + mu2))
+        pw2 = exp(lc + k * (log(k) - log(k + mu2))
                   + segment(wseq, 1, Wt) * (log(mu2) - log(mu2 + k) + log(p_f)));
       }
       if (egg_overdisp == 1 || intensity_family == 2) {
