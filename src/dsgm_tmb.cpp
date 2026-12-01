@@ -242,6 +242,8 @@ Type objective_function<Type>::operator() ()
   DATA_INTEGER(egg_overdisp);
   DATA_INTEGER(w_max);               // largest truncation of the sum over W for P(Y = 0)
   DATA_IVECTOR(w0_g);                // truncation for P(Y = 0) in each group (<= w_max)
+  DATA_INTEGER(mating);              // 1 = eggs from mated females only (exact family)
+  DATA_SCALAR(p_f);                  // probability that a worm is female (mating = 1)
 
   // Nu penalty (log-normal: log(nu) ~ N(nu_param1, nu_param2^2))
   DATA_INTEGER(use_nu_penalty);
@@ -376,12 +378,17 @@ Type objective_function<Type>::operator() ()
 
   vector<int> W_g(G);            // largest w in the sums of each group
   for (int g = 0; g < G; g++) W_g(g) = w0_g(g);
-  std::vector< vector<Type> > Cg;
+  // With mating, P(W~ = w) = NB(w; mu, k) - p_f^w NB(w; mu / p_f, k), w >= 1,
+  // so every sum is nbmix(mu, C) - nbmix(mu / p_f, C2) with C2(j, w) = p_f^w C(j, w);
+  // for the zero row P(Y = 0) = sum_w NB(w; mu, k) hz(w)
+  //                             + sum_{w >= 1} p_f^w NB(w; mu / p_f, k) (1 - hz(w)).
+  std::vector< vector<Type> > Cg, Cg2;
   if (exact) {
     for (int h = 0; h < Gp; h++)
       for (int j = 0; j < ex_n(h); j++)
         W_g(pgrp(h)) = std::max(W_g(pgrp(h)), ex_hi(ex_start(h) + j));
     Cg.resize(G);
+    if (mating == 1) Cg2.resize(G);
     for (int g = 0; g < G; g++) {
       int h  = h_of_g(g);
       int nh = (h >= 0) ? ex_n(h) : 0;
@@ -405,6 +412,17 @@ Type objective_function<Type>::operator() ()
             lf = -m + c * log(m) - lgc;
           }
           Cg[g]((1 + j) * Wc + w) = exp(lf);
+        }
+      }
+      if (mating == 1) {
+        Cg2[g].resize((1 + nh) * Wc);
+        Cg2[g].setZero();
+        Type pfw = Type(1.0);
+        for (int w = 1; w < Wc; w++) {
+          pfw *= p_f;
+          if (w <= w0) Cg2[g](w) = pfw * (Type(1.0) - hz(g, w));
+          for (int j = 0; j < nh; j++)
+            Cg2[g]((1 + j) * Wc + w) = pfw * Cg[g]((1 + j) * Wc + w);
         }
       }
     }
@@ -547,16 +565,26 @@ Type objective_function<Type>::operator() ()
       }
       for (int i = 0; i < (1 + nh) * Wc; i++) x[3 + 2 * n_samples + i] = Cg[g](i);
       CppAD::vector<Type> yv = nbmix(x);
+      CppAD::vector<Type> yv2;
+      if (mating == 1) {
+        CppAD::vector<Type> x2(x.size());
+        for (size_t i = 0; i < x.size(); i++) x2[i] = x[i];
+        for (int s = 0; s < n_samples; s++) x2[3 + s] = MU(g, s) / p_f;
+        for (int i = 0; i < (1 + nh) * Wc; i++) x2[3 + 2 * n_samples + i] = Cg2[g](i);
+        yv2 = nbmix(x2);
+      }
       Type hz_end = hz(g, w0_g(g) + 1);
       for (int s = 0; s < n_samples; s++) {
         if (grp_nneg(g) > Type(0.5)) {
           Type p0 = yv[s] + hz_end;
+          if (mating == 1) p0 += yv2[s];
           p0 = CppAD::CondExpLt(p0, Type(1e-10),             Type(1e-10),             p0);
           p0 = CppAD::CondExpGt(p0, Type(1.0) - Type(1e-10), Type(1.0) - Type(1e-10), p0);
           log_f_vals(s) += grp_nneg(g) * log(p0);
         }
         for (int j = 0; j < nh; j++) {
           Type L = yv[(1 + j) * n_samples + s];
+          if (mating == 1) L -= yv2[(1 + j) * n_samples + s];
           L = CppAD::CondExpLt(L, Type(1e-300), Type(1e-300), L);
           log_f_vals(s) += log(L);
         }

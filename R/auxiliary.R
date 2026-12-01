@@ -752,6 +752,8 @@ summary.RiskMapNTDtest <- function(object, ..., conf_level = 0.95) {
     # ---- 6. Intensity family (STH only) -------------------------------------
     res$intensity_family <- object$intensity_family %||% "gamma"
     res$w_max <- object$w_max
+    res$mating <- object$mating
+    res$p_f <- object$p_f
 
     # ---- metadata -----------------------------------------------------------
     res$conf_level      <- conf_level
@@ -1004,7 +1006,8 @@ print.summary.RiskMapNTDtest <- function(x, ...) {
       fam_label <- if (identical(x$intensity_family, "negbin"))
         "shifted Negative Binomial, C - 1 ~ NB2 (moment-matched)"
       else if (identical(x$intensity_family, "exact"))
-        sprintf("exact, sum over W up to w_max = %s", x$w_max %||% "?")
+        sprintf("exact%s", if (isTRUE(x$mating))
+          sprintf(", eggs from mated females (p_f = %s)", x$p_f %||% 0.5) else "")
       else
         "shifted Gamma (moment-matched)"
       cat(sprintf("Intensity likelihood C | C > 0: %s\n\n", fam_label))

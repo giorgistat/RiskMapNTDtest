@@ -323,6 +323,8 @@ pred_over_grid <- function(object,
           egg_overdisp      = isTRUE(object$egg_overdisp),
           w_max             = object$w_max %||% 60L,
           pos_hi            = object$pos_hi,
+          mating            = isTRUE(object$mating),
+          p_f               = object$p_f %||% 0.5,
           messages          = messages
         )
 
@@ -725,20 +727,33 @@ pred_target_grid <- function(object,
 
       nu_val    <- if (isTRUE(object$egg_overdisp)) object$par_hat$nu else Inf
       w_max_val <- if (!is.null(object$w_max)) object$w_max else 60L
+      mating_on <- isTRUE(object$mating)
+      p_f_val   <- if (!is.null(object$p_f)) object$p_f else 0.5
 
       f_target <- list(
         prevalence = function(lp) {
           mu_W <- exp(lp)
           k_W  <- k_fun(mu_W)
-          if (is.finite(nu_val))
+          if (is.finite(nu_val) || mating_on)
             .sth_egg_layer(mu_W, k_W, rho_val / v_ref, nu = nu_val,
-                           w_max = w_max_val)$prev
+                           w_max = w_max_val, mating = mating_on, p_f = p_f_val)$prev
           else
             1 - (k_W / (k_W + mu_W * c_rho))^k_W
         },
-        intensity   = function(lp) rho_val * exp(lp),   # standardised scale (e.g. EPG)
-        worm_burden = function(lp) exp(lp)
+        # mean intensity on the standardised scale (e.g. EPG): rho x mean mated females
+        intensity   = function(lp) {
+          mu_W <- exp(lp)
+          if (mating_on) rho_val * .sth_mated_mean(mu_W, k_fun(mu_W), p_f_val)
+          else           rho_val * mu_W
+        },
+        worm_burden = function(lp) exp(lp)            # mean number of female worms
       )
+      if (mating_on) {
+        f_target$total_worm_burden <- function(lp) exp(lp) / p_f_val
+        f_target$mated_worm_burden <- function(lp) {
+          mu_W <- exp(lp); .sth_mated_mean(mu_W, k_fun(mu_W), p_f_val)
+        }
+      }
       if (vary_k_flag) {
         f_target$aggregation <- function(lp) k_fun(exp(lp))
       }
@@ -2064,7 +2079,10 @@ assess_pp <- function(object,
               vary_k        = .(isTRUE(fit0$vary_k)),
               egg_overdisp  = .(isTRUE(fit0$egg_overdisp)),
               fix_nu        = .(fit0$fix_nu),
-              w_max         = .(fit0$w_max %||% 60L),
+              w_max         = .(if (identical(fit0$intensity_family, "exact")) NULL
+                                else fit0$w_max %||% 60L),
+              mating        = .(isTRUE(fit0$mating)),
+              p_f           = .(fit0$p_f %||% 0.5),
               power_val     = .(fit0$power_val),
               crs           = .(fit0$crs),
               scale_to_km   = .(fit0$scale_to_km),
@@ -2189,8 +2207,11 @@ assess_pp <- function(object,
           rho_i <- rho_i / v_out
 
           nu_i <- if (isTRUE(refit_i$egg_overdisp)) coef(refit_i)$nu else Inf
+          mate_i <- isTRUE(refit_i$mating)
+          pf_i   <- refit_i$p_f %||% 0.5
           el_i <- .sth_egg_layer(mu_W, agg_W, rho_i, nu = nu_i,
-                                 w_max = refit_i$w_max %||% 60L)
+                                 w_max = refit_i$w_max %||% 60L,
+                                 mating = mate_i, p_f = pf_i)
           prev_samples <- el_i$prev
           mu_C         <- el_i$mu_C
           sigma2_C     <- el_i$sigma2_C
@@ -2310,7 +2331,8 @@ assess_pp <- function(object,
               ## draws from the exact model: W ~ NB(mu_W, agg), Y | W
               agg_j  <- if (length(agg_W) == 1) agg_W else agg_W[j, ]
               rho_j  <- if (length(rho_i) == 1) rho_i else rho_i[j]
-              y_samp <- .sth_rsim(mu_W[j, ], agg_j, rho_j, nu = nu_i)
+              y_samp <- .sth_rsim(mu_W[j, ], agg_j, rho_j, nu = nu_i,
+                                  mating = mate_i, p_f = pf_i)
               support <- 0:max(max(y_samp), y_i[j])
             } else if(refit_i$intensity_family=="negbin") {
               ## proper Bernoulli gate + aligned shifted-NB draws
@@ -2362,7 +2384,8 @@ assess_pp <- function(object,
           if (get_AnPIT && y_i[j] > 0) {
             y_cond <- if (refit_i$intensity_family == "exact") {
               .sth_rpos(mu_W[j, ], if (length(agg_W) == 1) agg_W else agg_W[j, ],
-                        if (length(rho_i) == 1) rho_i else rho_i[j], nu = nu_i)
+                        if (length(rho_i) == 1) rho_i else rho_i[j], nu = nu_i,
+                        mating = mate_i, p_f = pf_i)
             } else {
               MASS::rnegbin(n_draw, mu = mu_C1[j, ], theta = phi_C[j, ]) + 1
             }

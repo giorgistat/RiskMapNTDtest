@@ -69,6 +69,8 @@ data {
   array[G] int<lower=0> pg_n;         // number of positives of each group
   array[G] int<lower=0> yr_g;         // largest c v / rho_lo among the group's positives
   real<lower=0, upper=1> win_tol;     // tolerance for the worm-burden tail length
+  int<lower=0, upper=1> mating;       // 1 = eggs from mated females only (exact family)
+  real<lower=0, upper=1> p_f;         // probability that a worm is female
 
   // Pairwise distance matrix between unique locations
   matrix[n_loc, n_loc] D_mat;
@@ -174,6 +176,8 @@ transformed parameters {
     k_g[g] = k;
 
     if (egg_overdisp == 1 || intensity_family == 2) {
+      // (exact family: P(Y = 0) is always the finite sum; hz is exp(-rho_v w)
+      //  for the Poisson egg layer)
       // P(W = w), w = 1..Wt, vectorised; P(W = 0) = exp(lp0).
       // Exact family: the sums stop where P(W = w) has decayed below win_tol,
       // at the current mu (w_tail); the zero sum adds the tail bound below.
@@ -197,18 +201,28 @@ transformed parameters {
       vector[Wt] pw = exp(lgamma(segment(wseq, 1, Wt) + k) - lgamma(k)
                           - segment(lgw1, 1, Wt) + lp0
                           + segment(wseq, 1, Wt) * (log(mu) - log(mu + k)));
-      if (egg_overdisp == 1) {
+      // Mating: P(W~ = w) = pw[w] - pw2[w], pw2[w] = p_f^w NB(w; mu / p_f, k)
+      vector[Wt] pw2 = rep_vector(0, Wt);
+      if (intensity_family == 2 && mating == 1) {
+        real mu2 = mu / p_f;
+        pw2 = exp(lgamma(segment(wseq, 1, Wt) + k) - lgamma(k)
+                  - segment(lgw1, 1, Wt) + k * (log(k) - log(k + mu2))
+                  + segment(wseq, 1, Wt) * (log(mu2) - log(mu2 + k) + log(p_f)));
+      }
+      if (egg_overdisp == 1 || intensity_family == 2) {
         real P0  = exp(lp0);
         real cum = P0 + sum(pw[1:w0]);
         real p0  = P0 + dot_product(pw[1:w0], hz[g, 2:(w0 + 1)])
                    + fmax(1.0 - cum, 0.0) * hz[g, w0 + 2];
+        if (intensity_family == 2 && mating == 1)
+          p0 += dot_product(pw2[1:w0], 1 - hz[g, 2:(w0 + 1)]);
         pr = 1.0 - p0;
       } else {
         pr = 1.0 - pow(k / (k + mu * c_rho[g]), k);
       }
       if (intensity_family == 2 && pg_n[g] > 0)
         lpos_g[g] = sum(log(block(Fx, pg_start[g], 1, pg_n[g], Wp)
-                            * pw[1:Wp] + 1e-300));
+                            * (pw[1:Wp] - pw2[1:Wp]) + 1e-300));
     } else {
       pr = 1.0 - pow(k / (k + mu * c_rho[g]), k);
     }
