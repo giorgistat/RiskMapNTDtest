@@ -1,5 +1,6 @@
 #include <TMB.hpp>
 #include <vector>
+#include <algorithm>
 
 // =============================================================================
 // dsgm_tmb.cpp
@@ -25,8 +26,8 @@
 //   given worm burden (day-to-day shedding, smear sampling), with CV 1/sqrt(nu).
 //   nu -> Inf recovers the Poisson model. Under egg_overdisp = 1,
 //     P(Y = 0) = sum_w P(W = w) (1 + (rho/v) w / nu)^(-nu)
-//   is evaluated as a finite sum up to w_max; the remaining tail mass is
-//   multiplied by the term at w_max + 1, an upper bound since the term
+//   is evaluated as a finite sum up to w0_g (per group); the remaining tail mass is
+//   multiplied by the term at w0_g + 1, an upper bound since the term
 //   decreases in w. nu is estimated (optionally with a log-normal penalty) or
 //   fixed through the TMB map.
 //
@@ -39,15 +40,17 @@
 // Intensity likelihood for C | C > 0 (controlled by intensity_family):
 //   0 = Shifted Gamma:           C - 1 ~ Gamma(kappa_C, theta_C)
 //   1 = Shifted NegBin2:         C - 1 ~ NB2(mu_C - 1, phi_C)
-//   2 = Exact:                   P(C = c) = sum_{w=1}^{w_max} P(W = w) f(c | w),
+//   2 = Exact:                   P(C = c) = sum_{w=1}^{hi_c} P(W = w) f(c | w),
 //                                f = NB2((rho/v) w, nu) or Poisson((rho/v) w)
 //   Families 0 and 1 are moment-matched approximations. Family 2 is the
-//   model's own distribution of a positive count, truncated at w_max. Each
-//   positive then contributes log P(C = c) and negatives log P(C = 0), so the
-//   two parts share one distribution. f(c | w) does not depend on S, so it is
-//   computed once per positive; per sample, the sum over w for all positives
-//   of a group is one atomic::matmul of F (n_h x w_max) with the P(W = w)
-//   values of all samples (w_max x n_samples).
+//   model's own distribution of a positive count. Each positive contributes
+//   log P(C = c) and negatives log P(C = 0), so the two parts share one
+//   distribution. The sum for count c stops at hi_c (data, ex_hi), set in R
+//   as c / (rho_lo / v) plus the length of the worm-burden tail, so that it
+//   covers the burdens that can produce c; P(Y = 0) is summed to w0_g with
+//   the tail bound above. For each group, all these sums for all MC samples
+//   are one call of the atomic nbmix (analytic derivatives), so the tape
+//   holds one node per group rather than one per term and sample.
 //
 // MDA effect (exponential decay):
 //   MDA_effect(i) = prod_{m: t_i > u_m} [1 - alpha_W * cov_m * exp(-(t_i-u_m)/gamma_W)]
@@ -70,6 +73,89 @@
 //   The objective is identical to the ungrouped dense-Cholesky version up to
 //   floating-point summation order.
 // =============================================================================
+
+
+// =============================================================================
+// Atomic nbmix: for one observation group, all MC samples at once,
+//   y(j, s) = sum_{w=0}^{W} C(j, w) P(W = w; mu_s, k_s),   W ~ NB(mu_s, k_s).
+// Input  x = [B, W, m, mu_1..mu_B, k_1..k_B, C (m x (W+1), row-major)].
+// Output y (m x B, row-major). Row j of C holds P(Y = c_j | W = w) for a
+// positive, or P(Y = 0 | W = w) minus its value at the truncation point for
+// the zero row. The derivatives are analytic:
+//   d log P(W = w) / d mu = k / (mu + k) (w / mu - 1)
+//   d log P(W = w) / d k  = sum_{i=1}^{w} 1 / (i - 1 + k) - w / (mu + k)
+//                           + log(k / (mu + k)) + mu / (mu + k)
+// so the tape stores one node per group instead of O(W x B) nodes.
+// =============================================================================
+template<class T>
+void nbmix_fwd(const CppAD::vector<T>& tx, CppAD::vector<T>& ty) {
+  const int B = CppAD::Integer(tx[0]);
+  const int W = CppAD::Integer(tx[1]);
+  const int m = CppAD::Integer(tx[2]);
+  const int o_mu = 3, o_k = 3 + B, o_C = 3 + 2 * B;
+  std::vector<T> pw(W + 1);
+  for (int s = 0; s < B; s++) {
+    T mu = tx[o_mu + s];
+    T k  = tx[o_k + s];
+    T lq = log(mu) - log(mu + k);
+    T lw = k * (log(k) - log(mu + k));
+    for (int w = 0; w <= W; w++) {
+      pw[w] = exp(lw);
+      lw += log((T(w) + k) / T(w + 1)) + lq;
+    }
+    for (int j = 0; j < m; j++) {
+      T acc = T(0);
+      for (int w = 0; w <= W; w++) acc += tx[o_C + j * (W + 1) + w] * pw[w];
+      ty[j * B + s] = acc;
+    }
+  }
+}
+
+template<class T>
+void nbmix_rev(const CppAD::vector<T>& tx, const CppAD::vector<T>& py,
+               CppAD::vector<T>& px) {
+  const int B = CppAD::Integer(tx[0]);
+  const int W = CppAD::Integer(tx[1]);
+  const int m = CppAD::Integer(tx[2]);
+  const int o_mu = 3, o_k = 3 + B, o_C = 3 + 2 * B;
+  for (size_t i = 0; i < px.size(); i++) px[i] = T(0);
+  std::vector<T> pw(W + 1), dmu(W + 1), dk(W + 1);
+  for (int s = 0; s < B; s++) {
+    T mu = tx[o_mu + s];
+    T k  = tx[o_k + s];
+    T lq = log(mu) - log(mu + k);
+    T lw = k * (log(k) - log(mu + k));
+    T a  = k / (mu + k);
+    T c0 = log(k) - log(mu + k) + mu / (mu + k);
+    T H  = T(0);
+    for (int w = 0; w <= W; w++) {
+      pw[w]  = exp(lw);
+      dmu[w] = a * (T(w) / mu - T(1));
+      dk[w]  = H - T(w) / (mu + k) + c0;
+      lw += log((T(w) + k) / T(w + 1)) + lq;
+      H  += T(1) / (T(w) + k);
+    }
+    T gmu = T(0), gk = T(0);
+    for (int j = 0; j < m; j++) {
+      T a_js = py[j * B + s];
+      for (int w = 0; w <= W; w++) {
+        T t = tx[o_C + j * (W + 1) + w] * pw[w];
+        gmu += a_js * t * dmu[w];
+        gk  += a_js * t * dk[w];
+        px[o_C + j * (W + 1) + w] += a_js * pw[w];
+      }
+    }
+    px[o_mu + s] = gmu;
+    px[o_k + s]  = gk;
+  }
+}
+
+TMB_ATOMIC_VECTOR_FUNCTION(
+  nbmix,
+  (size_t) (CppAD::Integer(tx[0]) * CppAD::Integer(tx[2])),
+  nbmix_fwd(tx, ty),
+  nbmix_rev(tx, py, px)
+)
 
 template<class Type>
 Type get_distance_sth(int i, int j, const vector<Type>& dist_vec, int n_loc) {
@@ -122,6 +208,7 @@ Type objective_function<Type>::operator() ()
   DATA_VECTOR(ex_y);           // positive counts ordered by positive-group [exact]
   DATA_IVECTOR(ex_start);      // first index in ex_y of each positive-group [exact]
   DATA_IVECTOR(ex_n);          // number of positives of each positive-group  [exact]
+  DATA_IVECTOR(ex_hi);         // upper limit of the sum over W for each positive [exact]
 
   // Alpha penalty
   DATA_INTEGER(use_alpha_penalty);
@@ -153,7 +240,8 @@ Type objective_function<Type>::operator() ()
 
   // Egg-output overdispersion: 0 = Poisson egg layer, 1 = NB2 with shape nu
   DATA_INTEGER(egg_overdisp);
-  DATA_INTEGER(w_max);               // truncation of the sum over W for P(Y = 0)
+  DATA_INTEGER(w_max);               // largest truncation of the sum over W for P(Y = 0)
+  DATA_IVECTOR(w0_g);                // truncation for P(Y = 0) in each group (<= w_max)
 
   // Nu penalty (log-normal: log(nu) ~ N(nu_param1, nu_param2^2))
   DATA_INTEGER(use_nu_penalty);
@@ -273,25 +361,41 @@ Type objective_function<Type>::operator() ()
         hz(g, w) = pow(Type(1.0) + rho_g(g) * Type(w) / nu, -nu);
   }
 
-  // Exact family: F_h(j, w-1) = P(Y = c_j | W = w) for the positives of
-  // positive-group h, and storage for P(W = w) of each sample
+  // P(Y = 0 | W = w) for the Poisson egg layer, used by the exact family
+  if (egg_overdisp == 0 && exact) {
+    for (int g = 0; g < G; g++)
+      for (int w = 0; w <= w_max + 1; w++)
+        hz(g, w) = exp(-rho_g(g) * Type(w));
+  }
+
+  // Exact family: per group, the coefficient matrix of nbmix (row 0: zeros;
+  // rows 1..n_h: P(Y = c_j | W = w) for the group's positives), W_g columns + 1
   vector<int> h_of_g(G);
   h_of_g.fill(-1);
   for (int h = 0; h < Gp; h++) h_of_g(pgrp(h)) = h;
 
-  std::vector< matrix<Type> > F_h, PW_h;
+  vector<int> W_g(G);            // largest w in the sums of each group
+  for (int g = 0; g < G; g++) W_g(g) = w0_g(g);
+  std::vector< vector<Type> > Cg;
   if (exact) {
-    F_h.resize(Gp);
-    PW_h.resize(Gp);
-    for (int h = 0; h < Gp; h++) {
-      int  g  = pgrp(h);
+    for (int h = 0; h < Gp; h++)
+      for (int j = 0; j < ex_n(h); j++)
+        W_g(pgrp(h)) = std::max(W_g(pgrp(h)), ex_hi(ex_start(h) + j));
+    Cg.resize(G);
+    for (int g = 0; g < G; g++) {
+      int h  = h_of_g(g);
+      int nh = (h >= 0) ? ex_n(h) : 0;
+      int Wc = W_g(g) + 1;
+      int w0 = w0_g(g);
+      Cg[g].resize((1 + nh) * Wc);
+      Cg[g].setZero();
+      for (int w = 0; w <= w0; w++) Cg[g](w) = hz(g, w) - hz(g, w0 + 1);
       Type rv = rho_g(g);
-      F_h[h].resize(ex_n(h), w_max);
-      PW_h[h].resize(w_max, n_samples);
-      for (int j = 0; j < ex_n(h); j++) {
+      for (int j = 0; j < nh; j++) {
         Type c   = ex_y(ex_start(h) + j);
         Type lgc = lgamma(c + Type(1.0));
-        for (int w = 1; w <= w_max; w++) {
+        int  hi  = ex_hi(ex_start(h) + j);
+        for (int w = 1; w <= hi; w++) {
           Type m = rv * Type(w);
           Type lf;
           if (egg_overdisp == 1) {
@@ -300,11 +404,12 @@ Type objective_function<Type>::operator() ()
           } else {
             lf = -m + c * log(m) - lgc;
           }
-          F_h[h](j, w - 1) = exp(lf);
+          Cg[g]((1 + j) * Wc + w) = exp(lf);
         }
       }
     }
   }
+  matrix<Type> MU(exact ? G : 0, exact ? n_samples : 0), KK(exact ? G : 0, exact ? n_samples : 0);
 
   // ===========================================================================
   // MONTE CARLO LOOP
@@ -325,13 +430,16 @@ Type objective_function<Type>::operator() ()
       Type k_i  = (vary_k == 1) ?
         exp(log_k + omega1 * log(mu_W + Type(1e-10))) : k;
 
-      // P(W = w), w = 0..w_max, by the NB recursion
+      if (exact) { MU(g, s) = mu_W; KK(g, s) = k_i; continue; }
+
+      // P(W = w), w = 0..w0, by the NB recursion; cum = P(W <= w0)
+      int  w0  = w0_g(g);
       Type cum = Type(0.0);
       if (use_pw) {
         Type q = mu_W / (mu_W + k_i);
         pwv(0) = pow(k_i / (k_i + mu_W), k_i);
         cum    = pwv(0);
-        for (int w = 1; w <= w_max; w++) {
+        for (int w = 1; w <= w0; w++) {
           pwv(w) = pwv(w - 1) * (Type(w - 1) + k_i) / Type(w) * q;
           cum   += pwv(w);
         }
@@ -341,10 +449,10 @@ Type objective_function<Type>::operator() ()
       if (egg_overdisp == 1) {
         // P(Y = 0) = sum_w NB(w; mu_W, k_i) (1 + rho_v w / nu)^(-nu)
         Type p0 = Type(0.0);
-        for (int w = 0; w <= w_max; w++) p0 += pwv(w) * hz(g, w);
+        for (int w = 0; w <= w0; w++) p0 += pwv(w) * hz(g, w);
         Type tail = Type(1.0) - cum;
         tail = CppAD::CondExpLt(tail, Type(0.0), Type(0.0), tail);
-        p0  += tail * hz(g, w_max + 1);
+        p0  += tail * hz(g, w0 + 1);
         pr_r = Type(1.0) - p0;
       } else {
         Type ratio = k_i / (k_i + mu_W * crho_g(g));
@@ -355,14 +463,8 @@ Type objective_function<Type>::operator() ()
       Type pr = CppAD::CondExpLt(pr_r, Type(1e-10),             Type(1e-10),             pr_r);
       pr      = CppAD::CondExpGt(pr,   Type(1.0) - Type(1e-10), Type(1.0) - Type(1e-10), pr);
 
-      // exact family: positives enter through log P(C = c) below, not log(pr)
-      if (!exact && grp_npos(g) > Type(0.5)) ll += grp_npos(g) * log(pr);
+      if (grp_npos(g) > Type(0.5)) ll += grp_npos(g) * log(pr);
       if (grp_nneg(g) > Type(0.5)) ll += grp_nneg(g) * log(Type(1.0) - pr);
-
-      if (exact && h_of_g(g) >= 0) {
-        int h = h_of_g(g);
-        for (int w = 1; w <= w_max; w++) PW_h[h](w - 1, s) = pwv(w);
-      }
     }
 
     // ----- Intensity likelihood (per positive-group, approximate families) -----
@@ -431,14 +533,32 @@ Type objective_function<Type>::operator() ()
     log_f_vals(s) = ll + log_prior;
   }
 
-  // ----- Exact family: log P(C = c) for every positive and sample -----
+  // ----- Exact family: negatives log P(C = 0), positives log P(C = c) -----
   if (exact) {
-    for (int h = 0; h < Gp; h++) {
-      matrix<Type> L = atomic::matmul(F_h[h], PW_h[h]);   // n_h x n_samples
+    for (int g = 0; g < G; g++) {
+      int h  = h_of_g(g);
+      int nh = (h >= 0) ? ex_n(h) : 0;
+      int Wc = W_g(g) + 1;
+      CppAD::vector<Type> x(3 + 2 * n_samples + (1 + nh) * Wc);
+      x[0] = Type(n_samples); x[1] = Type(W_g(g)); x[2] = Type(1 + nh);
       for (int s = 0; s < n_samples; s++) {
-        for (int j = 0; j < ex_n(h); j++) {
-          Type Ljs = CppAD::CondExpLt(L(j, s), Type(1e-300), Type(1e-300), L(j, s));
-          log_f_vals(s) += log(Ljs);
+        x[3 + s]             = MU(g, s);
+        x[3 + n_samples + s] = KK(g, s);
+      }
+      for (int i = 0; i < (1 + nh) * Wc; i++) x[3 + 2 * n_samples + i] = Cg[g](i);
+      CppAD::vector<Type> yv = nbmix(x);
+      Type hz_end = hz(g, w0_g(g) + 1);
+      for (int s = 0; s < n_samples; s++) {
+        if (grp_nneg(g) > Type(0.5)) {
+          Type p0 = yv[s] + hz_end;
+          p0 = CppAD::CondExpLt(p0, Type(1e-10),             Type(1e-10),             p0);
+          p0 = CppAD::CondExpGt(p0, Type(1.0) - Type(1e-10), Type(1.0) - Type(1e-10), p0);
+          log_f_vals(s) += grp_nneg(g) * log(p0);
+        }
+        for (int j = 0; j < nh; j++) {
+          Type L = yv[(1 + j) * n_samples + s];
+          L = CppAD::CondExpLt(L, Type(1e-300), Type(1e-300), L);
+          log_f_vals(s) += log(L);
         }
       }
     }

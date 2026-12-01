@@ -120,16 +120,29 @@
   y
 }
 
-##' Choose the truncation point of the sum over the worm burden
+##' Limits of the sums over the worm burden for the exact likelihood
 ##'
-##' Returns the smallest \code{w_max} (at least \code{w_min}) such that (i)
-##' \eqn{P(W > w_{max}) < tol} at the largest fitted mean burden and (ii)
-##' \code{w_max} is at least \code{mult} times the number of worms needed on
-##' average to produce the largest observed count.
+##' The worm-burden tail length \code{w_tail} is the largest
+##' \eqn{(1 - tol)} quantile of \eqn{W \sim NB(\mu, k(\mu))} over
+##' \eqn{\mu \le} \code{mu_max}. \eqn{P(Y = 0)} is summed to
+##' \code{max(w_min, w_tail)} (with the tail bound). The sum for a positive
+##' count \eqn{c} with standardisation factor \eqn{v} stops at
+##' \eqn{\lceil c v / \rho_{lo} \rceil + w_{tail}}, with
+##' \eqn{\rho_{lo} = \rho_0 / } \code{rho_factor}: it covers the burdens
+##' that produce \eqn{c} for any \eqn{\rho \ge \rho_{lo}}, plus the length
+##' over which \eqn{P(W = w)} decays by \code{tol} beyond them.
+##'
+##' @param y Positive counts. @param v Their standardisation factors.
+##' @param rho0 Current value of \eqn{\rho}. @param mu_max Largest plausible
+##'   mean burden. @param k_fun Function giving the aggregation at \eqn{\mu}.
+##' @return A list with \code{hi} (one limit per positive) and \code{w_max}
+##'   (limit for \eqn{P(Y = 0)}).
 ##' @keywords internal
-.sth_auto_w_max <- function(y_max, r_min, mu_max, k_at_mu_max,
-                            w_min = 60L, mult = 3, tol = 1e-8, cap = 5000L) {
-  w1 <- ceiling(mult * y_max / r_min)
-  w2 <- stats::qnbinom(1 - tol, size = k_at_mu_max, mu = mu_max)
-  as.integer(min(max(w_min, w1, w2), cap))
+.sth_windows <- function(y, v, rho0, mu_max, k_fun, tol = 1e-10,
+                         rho_factor = 3, w_min = 60L, cap = 5000L) {
+  mu_grid <- exp(seq(log(mu_max) - 12, log(mu_max), length.out = 60))
+  w_tail  <- max(stats::qnbinom(1 - tol, size = k_fun(mu_grid), mu = mu_grid), 1)
+  hi <- pmin(ceiling(y * v * rho_factor / rho0) + w_tail, cap)
+  list(hi = as.integer(hi), w_max = as.integer(min(max(w_min, w_tail), cap)),
+       w_tail = w_tail, rho_lo = rho0 / rho_factor)
 }

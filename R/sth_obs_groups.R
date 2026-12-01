@@ -13,7 +13,8 @@
 ##' @return A list of data items consumed by \code{src/dsgm_tmb.cpp}.
 ##' @keywords internal
 .sth_obs_groups <- function(y_prev, intensity_data, D, cov_offset, ID_coords,
-                            survey_times, int_mat, std_factor = NULL) {
+                            survey_times, int_mat, std_factor = NULL,
+                            pos_hi = NULL) {
 
   if (is.null(std_factor)) std_factor <- rep(1, length(y_prev))
   hx  <- function(x) sprintf("%a", as.numeric(x))
@@ -43,6 +44,12 @@
   # exact intensity family: positives ordered by positive-group
   ex_ord <- order(pos_pg)
   ex_n   <- tabulate(pos_pg, Gp)
+  if (is.null(pos_hi)) pos_hi <- rep(1L, length(pg))
+  stopifnot(length(pos_hi) == length(pg))
+  # Stan indexing of the same ordering, by group (1-based; 0 = no positives)
+  pg_n_all     <- tabulate(pg, G)
+  pg_start_all <- integer(G)
+  pg_start_all[pgrp] <- c(1L, cumsum(ex_n) + 1L)[seq_len(Gp)]
 
   list(
     grp_rep      = as.integer(match(seq_len(G), grp) - 1L),
@@ -60,6 +67,9 @@
     ex_y         = as.numeric(intensity_data[ex_ord]),
     ex_start     = as.integer(c(0L, cumsum(ex_n))[seq_len(Gp)]),
     ex_n         = as.integer(ex_n),
+    ex_hi        = as.integer(pos_hi[ex_ord]),
+    pg_start     = as.integer(pg_start_all),    # Stan only
+    pg_n         = as.integer(pg_n_all),        # Stan only
     pos_grp      = as.integer(pg),               # group of each positive (1-based, Stan)
     n_groups     = G
   )

@@ -171,6 +171,14 @@ convert_penalty_to_tmb <- function(penalty) {
 ##'   \eqn{Y \mid W \sim NB2((\rho/v) W, \nu)}; see \code{dsgm()}.
 ##' @param fix_nu Optional value at which \eqn{\nu} is held fixed (STH only).
 ##' @param w_max Truncation of the sum over \eqn{W} in \eqn{P(Y = 0)} (STH only).
+##' @param pos_hi Upper limit of the sum over \eqn{W} for each positive count
+##'   (exact family, STH only); \code{NULL} = \code{w_max} for all.
+##' @param auto_windows Logical (exact family). If \code{TRUE}, the limits of
+##'   the sums over \eqn{W} are reset per observation group from the samples
+##'   of \eqn{S}: the worm-burden tail length of a group is taken at three
+##'   times its largest sampled mean burden, \eqn{P(Y = 0)} is summed to that
+##'   length and each positive count \eqn{c} to \eqn{c v / \rho_{lo}} plus
+##'   that length, with \eqn{\rho_{lo} = \rho_0 / 3}.
 ##' @keywords internal
 ##' @importFrom TMB MakeADFun sdreport
 ##' @importFrom stats nlminb
@@ -204,6 +212,8 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
                          egg_overdisp      = FALSE,
                          fix_nu            = NULL,
                          w_max             = 60L,
+                         pos_hi            = NULL,
+                         auto_windows      = FALSE,
                          use_hessian_refinement = TRUE,
                          messages          = TRUE) {
 
@@ -285,12 +295,46 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
                               ID_coords      = ID_coords - 1L,
                               survey_times   = survey_times_data,
                               int_mat        = int_mat,
-                              std_factor     = std_factor)
+                              std_factor     = std_factor,
+                              pos_hi         = if (is.null(pos_hi)) rep(w_max, sum(y_prev == 1)) else pos_hi)
   if (messages)
     message(sprintf("  Observation groups: %d observations -> %d groups (%d with positives)",
                     n, grp_data$n_groups, length(grp_data$pgrp)))
   grp_data$n_groups <- NULL
   grp_data$pos_grp  <- NULL       # used by the Stan sampler only
+  grp_data$pg_start <- NULL
+  grp_data$pg_n     <- NULL
+
+  # Limits of the sums over W (exact family): per group, from the S samples
+  G_all <- length(grp_data$grp_rep)
+  w0_g  <- rep(as.integer(w_max), G_all)
+  if (isTRUE(auto_windows) && as.integer(intensity_family) == 2L) {
+    rep_obs  <- grp_data$grp_rep + 1L
+    aW_0 <- if (!is.null(fix_alpha_W)) fix_alpha_W else if (!is.null(par0$alpha_W)) par0$alpha_W else 0
+    gW_0 <- if (!is.null(fix_gamma_W)) fix_gamma_W else if (!is.null(par0$gamma_W)) par0$gamma_W else 1
+    mda_par0 <- if (use_mda) compute_mda_effect(survey_times_data, mda_times, int_mat,
+                                                aW_0, gW_0, kappa = 1) else rep(1, n)
+    eta_g    <- as.numeric(D %*% par0$beta + cov_offset)[rep_obs] +
+      log(pmax(mda_par0[rep_obs], 1e-300))
+    Smax_g   <- apply(S_samples[, ID_coords[rep_obs], drop = FALSE], 2, max)
+    mu_max_g <- 3 * exp(eta_g + Smax_g)
+    o1_w     <- if (vary_k) { if (!is.null(par0$omega1)) par0$omega1 else omega1_start } else 0
+    wt_g <- vapply(mu_max_g, function(mm) {
+      mg <- exp(seq(log(mm) - 12, log(mm), length.out = 30))
+      max(stats::qnbinom(1 - 1e-10, size = par0$k * mg^o1_w, mu = mg), 1)
+    }, numeric(1))
+    w0_g <- as.integer(pmin(pmax(wt_g, 10), 5000))
+    ex_g <- rep(grp_data$pgrp + 1L, grp_data$ex_n)          # group of each ordered positive
+    v_g  <- as.numeric(std_factor[rep_obs])
+    grp_data$ex_hi <- as.integer(pmin(ceiling(grp_data$ex_y * v_g[ex_g] * 3 / par0$rho) +
+                                        wt_g[ex_g], 5000))
+    if (messages)
+      message(sprintf(paste0("  Exact likelihood: P(Y = 0) summed to w = %d-%d (median %d); ",
+                             "positive counts to w = %d-%d (median %d)"),
+                      min(w0_g), max(w0_g), as.integer(stats::median(w0_g)),
+                      min(grp_data$ex_hi), max(grp_data$ex_hi),
+                      as.integer(stats::median(grp_data$ex_hi))))
+  }
 
   # nu: estimated when egg_overdisp = TRUE and fix_nu is NULL; penalised only then
   est_nu <- isTRUE(egg_overdisp) && is.null(fix_nu)
@@ -331,7 +375,8 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
       intensity_family         = as.integer(intensity_family),
       vary_k                   = vary_k_int,
       egg_overdisp             = as.integer(isTRUE(egg_overdisp)),
-      w_max                    = as.integer(w_max),
+      w_max                    = as.integer(max(w0_g)),
+      w0_g                     = as.integer(w0_g),
       use_nu_penalty           = as.integer(tmb_penalty$use_nu_penalty),
       nu_param1                = tmb_penalty$nu_param1,
       nu_param2                = tmb_penalty$nu_param2
