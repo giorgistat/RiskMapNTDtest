@@ -81,6 +81,7 @@ data {
   real<lower=0> rho;     // Eggs per standardised unit (e.g. EPG) per worm
   real<lower=0> sigma2;  // GP variance
   real<lower=0> phi;     // GP range
+  real<lower=0> nu2;     // nugget ratio tau2 / sigma2 (0 = none; units are surveys if > 0)
   real<lower=0> nu;      // Egg-output shape (unused when egg_overdisp = 0)
 
   int<lower=0, upper=1> vary_k;
@@ -136,7 +137,7 @@ transformed data {
   }
 
   for (i in 1:n_loc) {
-    R[i, i] = 1.0;
+    R[i, i] = 1.0 + nu2;
     for (j in (i + 1):n_loc) {
       R[i, j] = exp(-D_mat[i, j] / phi);
       R[j, i] = R[i, j];

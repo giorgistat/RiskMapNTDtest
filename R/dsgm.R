@@ -562,6 +562,13 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
 ##'   Default \code{FALSE}.
 ##' @param p_f Probability that a worm is female (default 0.5), used when
 ##'   \code{mating = TRUE}.
+##' @param survey_re Logical (STH only). If \code{TRUE}, adds an independent
+##'   survey-level effect \eqn{Z_i \sim N(0, \tau^2)} to the log mean worm
+##'   burden, a survey being a location at a given value of \code{time}
+##'   (which is then required). Surveys at the same location share
+##'   \eqn{S(x)}. The latent Gaussian vector is defined over surveys, with
+##'   covariance \eqn{\sigma^2 R + \tau^2 I}; \eqn{\tau^2} is estimated.
+##'   Default \code{FALSE}.
 ##' @param worm_family Distribution for the latent worm burden (LF model only).
 ##'   \code{"negbin"} (default) = Negative Binomial, with aggregation parameter
 ##'   \eqn{\omega} estimated (or fixed via \code{fix_k}). \code{"poisson"} = the
@@ -593,6 +600,7 @@ dsgm <- function(formula,
                  w_max            = NULL,
                  mating           = FALSE,
                  p_f              = 0.5,
+                 survey_re        = FALSE,
                  crs              = NULL,
                  convert_to_crs   = NULL,
                  scale_to_km      = TRUE,
@@ -748,6 +756,14 @@ dsgm <- function(formula,
     which(apply(coords_u, 1, function(y) all(abs(x - y) < 1e-10)))[1])
   if (messages) message(sprintf("Identified %d unique spatial locations", n_loc))
 
+  survey_re <- isTRUE(survey_re)
+  if (survey_re && model != "sth")
+    stop("survey_re = TRUE is currently implemented for model = 'sth' only")
+  if (survey_re && !use_mda) {
+    time_name <- deparse(substitute(time))
+    if (time_name == "NULL" || !time_name %in% names(data))
+      stop("'time' column not found in 'data' (required when survey_re = TRUE)")
+  }
   if (use_mda) {
     time_name <- deparse(substitute(time))
     if (time_name == "NULL" || !time_name %in% names(data))
@@ -762,7 +778,8 @@ dsgm <- function(formula,
     if (ncol(int_mat) != length(mda_times))
       stop(sprintf("'int_mat' must have %d columns", length(mda_times)))
   } else {
-    survey_times_data <- rep(0, n)
+    survey_times_data <- if (survey_re) as.numeric(data[[time_name]]) else rep(0, n)
+    if (survey_re && any(is.na(survey_times_data))) stop("Missing values in 'time' variable")
     mda_times         <- 0
     int_mat           <- matrix(0, nrow = n, ncol = 1)
   }
@@ -827,13 +844,33 @@ dsgm <- function(formula,
         start_pars        = start_pars,
         messages          = messages)
     }
+    # Survey-level effect: the latent Gaussian vector is defined over surveys
+    # (location x time), with covariance sigma2 R + tau2 I; surveys at the
+    # same location are at distance zero, so they share S(x)
+    if (survey_re) {
+      ukey        <- paste(ID_coords, survey_times_data)
+      first       <- !duplicated(ukey)
+      ID_units    <- match(ukey, ukey[first])
+      coords_units <- coords_u[ID_coords[first], , drop = FALSE]
+      if (is.null(par0$tau2) || !is.finite(par0$tau2) || par0$tau2 <= 0)
+        par0$tau2 <- if (!is.null(start_pars$tau2)) start_pars$tau2 else 0.2 * par0$sigma2
+      if (messages)
+        message(sprintf("Survey-level effect: %d surveys at %d locations (tau2 start %.3g)",
+                        nrow(coords_units), n_loc, par0$tau2))
+    } else {
+      ID_units     <- ID_coords
+      coords_units <- coords_u
+      par0$tau2    <- NULL
+    }
+
     # Limits of the sums over W. Exact family with w_max = NULL: P(Y = 0) to
     # the worm-burden tail length, each positive count c to c / (rho_lo / v)
     # plus that length (see .sth_windows()); otherwise every sum stops at w_max.
     pos_hi <- rep(w_max, n_pos)
     if (auto_w_max && exact_int) {
       # largest plausible mean burden: fixed effects at theta_0 plus 3 SD of S
-      eta_max <- max(as.numeric(D %*% par0$beta + cov_offset)) + 3 * sqrt(par0$sigma2)
+      eta_max <- max(as.numeric(D %*% par0$beta + cov_offset)) +
+        3 * sqrt(par0$sigma2 + if (survey_re) par0$tau2 else 0)
       o1_w    <- if (!is.null(par0$omega1)) par0$omega1 else omega1_start
       k_fun   <- if (vary_k) function(m) par0$k * m^o1_w else function(m) rep(par0$k, length(m))
       win     <- .sth_windows(intensity_data, std_vals[y_prev == 1], par0$rho,
@@ -872,8 +909,9 @@ dsgm <- function(formula,
       y_prev            = y_prev,
       intensity_data    = intensity_data,
       D                 = D,
-      coords            = coords_u,
-      ID_coords         = ID_coords,
+      coords            = coords_units,
+      ID_coords         = ID_units,
+      nu2               = if (survey_re) par0$tau2 / par0$sigma2 else 0,
       int_mat           = int_mat,
       survey_times_data = survey_times_data,
       mda_times         = mda_times,
@@ -912,8 +950,9 @@ dsgm <- function(formula,
       y_prev            = y_prev,
       intensity_data    = intensity_data,
       D                 = D,
-      coords            = coords_u,
-      ID_coords         = ID_coords,
+      coords            = coords_units,
+      ID_coords         = ID_units,
+      survey_re         = survey_re,
       int_mat           = int_mat,
       survey_times_data = survey_times_data,
       mda_times         = mda_times,
@@ -968,6 +1007,9 @@ dsgm <- function(formula,
       survey_times_data = survey_times_data,
       int_mat           = int_mat,
       ID_coords         = ID_coords,
+      survey_re         = survey_re,
+      ID_units          = ID_units,
+      coords_units      = coords_units,
       fix_alpha_W       = fix_alpha_W,
       fix_gamma_W       = fix_gamma_W,
       use_mda           = use_mda,
@@ -1189,6 +1231,7 @@ sample_spatial_process_stan <- function(y_prev,
                                         pos_hi           = NULL,
                                         mating           = FALSE,
                                         p_f              = 0.5,
+                                        nu2              = 0,
                                         backend          = NULL,
                                         messages         = TRUE) {
 
@@ -1263,6 +1306,7 @@ sample_spatial_process_stan <- function(y_prev,
     rho              = par$rho,
     sigma2           = par$sigma2,
     phi              = par$phi,
+    nu2              = nu2,
     nu               = nu_val,
     vary_k           = as.integer(vary_k),
     intensity_family = as.integer(intensity_family),

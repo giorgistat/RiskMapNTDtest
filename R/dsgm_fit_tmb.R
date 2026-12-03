@@ -217,6 +217,7 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
                          auto_windows      = FALSE,
                          mating            = FALSE,
                          p_f               = 0.5,
+                         survey_re         = FALSE,
                          use_hessian_refinement = TRUE,
                          messages          = TRUE) {
 
@@ -355,6 +356,7 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
       ID_coords                = ID_coords - 1L,
       dist_vec                 = dist_vec,
       n_loc                    = as.integer(n_loc),
+      use_nugget               = as.integer(isTRUE(survey_re)),
       survey_times             = survey_times_data,
       mda_times                = mda_times,
       mda_i                    = mda_i,
@@ -401,7 +403,8 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
     omega1      = omega1_init,
     log_nu      = if (!is.null(fix_nu)) log(fix_nu)
                   else if (!is.null(par0$nu) && is.finite(par0$nu)) log(par0$nu)
-                  else 0.0
+                  else 0.0,
+    log_nu2     = if (isTRUE(survey_re)) log(par0$tau2 / par0$sigma2) else 0.0
   )
 
   map_list <- list()
@@ -415,6 +418,8 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
     parameters$omega1 <- 0.0
     map_list$omega1   <- factor(NA)
   }
+
+  if (!isTRUE(survey_re)) map_list$log_nu2 <- factor(NA)
 
   if (!use_mda) {
     map_list$logit_alpha <- factor(NA)
@@ -522,7 +527,8 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
         gamma_W = par_est["gamma_W", "Estimate"]
       ),
       if (vary_k) list(omega1 = omega1_est),
-      if (isTRUE(egg_overdisp)) list(nu = if (est_nu) par_est["nu", "Estimate"] else fix_nu)
+      if (isTRUE(egg_overdisp)) list(nu = if (est_nu) par_est["nu", "Estimate"] else fix_nu),
+      if (isTRUE(survey_re)) list(tau2 = par_est["tau2", "Estimate"])
     ),
     params_se = c(
       list(
@@ -537,9 +543,11 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
         gamma_W = par_est["gamma_W", "Std. Error"]
       ),
       if (vary_k) list(omega1 = omega1_se),
-      if (isTRUE(egg_overdisp)) list(nu = if (est_nu) par_est["nu", "Std. Error"] else NA_real_)
+      if (isTRUE(egg_overdisp)) list(nu = if (est_nu) par_est["nu", "Std. Error"] else NA_real_),
+      if (isTRUE(survey_re)) list(tau2 = par_est["tau2", "Std. Error"])
     ),
     vary_k           = vary_k,
+    survey_re        = isTRUE(survey_re),
     egg_overdisp     = isTRUE(egg_overdisp),
     fix_nu           = fix_nu,
     convergence      = opt$convergence,

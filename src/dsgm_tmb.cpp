@@ -231,6 +231,7 @@ Type objective_function<Type>::operator() ()
 
   DATA_VECTOR(dist_vec);
   DATA_INTEGER(n_loc);
+  DATA_INTEGER(use_nugget);   // 1: units are surveys, Sigma = sigma2 (R + nu2 I)
 
   // MDA block
   DATA_VECTOR(survey_times);
@@ -311,6 +312,7 @@ Type objective_function<Type>::operator() ()
   PARAMETER(log_phi);
   PARAMETER(omega1);      // slope of log(omega) on log(mu_W); fixed at 0 when vary_k=0
   PARAMETER(log_nu);      // log shape of the egg-output multiplier; mapped out when egg_overdisp=0
+  PARAMETER(log_nu2);     // log(tau2 / sigma2), survey-level nugget; mapped out when use_nugget=0
 
   const Type k       = exp(log_k);
   const Type rho     = exp(log_rho);
@@ -318,6 +320,8 @@ Type objective_function<Type>::operator() ()
   const Type gamma_W = exp(log_gamma);
   const Type sigma2  = exp(log_sigma2);
   const Type phi     = exp(log_phi);
+  const Type nu2     = (use_nugget == 1) ? exp(log_nu2) : Type(0.0);
+  const Type tau2    = sigma2 * nu2;
   const Type nu      = exp(log_nu);
   const Type inv_nu  = (egg_overdisp == 1) ? Type(1.0) / nu : Type(0.0);
 
@@ -349,7 +353,7 @@ Type objective_function<Type>::operator() ()
 
   matrix<Type> R(n_loc, n_loc);
   for (int i = 0; i < n_loc; i++) {
-    R(i, i) = Type(1.0);
+    R(i, i) = Type(1.0) + nu2;
     for (int j = i + 1; j < n_loc; j++) {
       Type r  = exp(-get_distance_sth(i, j, dist_vec, n_loc) / phi);
       R(i, j) = r;
@@ -701,6 +705,7 @@ Type objective_function<Type>::operator() ()
   ADREPORT(phi);
   ADREPORT(omega1);
   ADREPORT(nu);
+  ADREPORT(tau2);
 
   return nll;
 }
