@@ -70,16 +70,20 @@ functions {
 
   // ---- Poisson branch (exact omega -> infinity limit) ----------------------
 
-  real p_mf_pois(real mu_W, real alpha) {
+  // With mating = 1, mu_W is the mean FEMALE burden: MF requires a mated
+  // female (Poisson females and males, polygamy), antigen any worm, so the
+  // total burden mu_W / p_f enters the serological probability.
+  real p_mf_pois(real mu_W, real alpha, int mating, real p_f) {
     real c_alpha = 1.0 - exp(-alpha);
     real pr      = 1.0 - exp(-mu_W * c_alpha);
+    if (mating == 1) pr *= 1.0 - exp(-mu_W * (1.0 - p_f) / p_f);
     pr = fmax(pr, 1e-10);
     pr = fmin(pr, 1.0 - 1e-10);
     return pr;
   }
 
-  real p_cfa_pois(real mu_W, real gamma_sens) {
-    real pr = gamma_sens * (1.0 - exp(-mu_W));
+  real p_cfa_pois(real mu_W, real gamma_sens, int mating, real p_f) {
+    real pr = gamma_sens * (1.0 - exp(-mu_W / (mating == 1 ? p_f : 1.0)));
     pr = fmax(pr, 1e-10);
     pr = fmin(pr, 1.0 - 1e-10);
     return pr;
@@ -119,6 +123,8 @@ data {
   real<lower=0>          omega;       // NB aggregation parameter (unused if worm_family == 1)
   real<lower=0>          alpha;       // MF detection rate per worm
   real<lower=0,upper=1>  gamma_sens;  // Serological sensitivity (fixed by user)
+  int<lower=0, upper=1>  mating;      // 1 = MF from mated females only (Poisson branch)
+  real<lower=0,upper=1>  p_f;         // probability that a worm is female
 
   // Optional MDA effect
   // use_mda = 0: no MDA; mda_impact is ignored (pass a vector of ones)
@@ -172,9 +178,9 @@ transformed parameters {
     if (worm_family == 1) {
       // Poisson (exact omega -> infinity limit); omega is not read here
       if (is_mf[i] == 1) {
-        prob[i] = p_mf_pois(mu_W[i], alpha);
+        prob[i] = p_mf_pois(mu_W[i], alpha, mating, p_f);
       } else {
-        prob[i] = p_cfa_pois(mu_W[i], gamma_sens);
+        prob[i] = p_cfa_pois(mu_W[i], gamma_sens, mating, p_f);
       }
     } else {
       // Negative Binomial

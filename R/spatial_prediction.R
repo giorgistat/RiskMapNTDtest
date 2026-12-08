@@ -349,6 +349,8 @@ pred_over_grid <- function(object,
                             sigma2 = par_hat$sigma2, phi = par_hat$phi),
           mda_impact = mda_impact,
           worm_family = if (identical(object$worm_family, "poisson")) 1L else 0L,  # <-- NEW
+          mating     = as.integer(isTRUE(object$mating)),
+          p_f        = object$p_f %||% 0.5,
           n_samples  = n_samples_stan,
           n_warmup   = n_warmup_stan,
           n_chains   = n_chains_stan,
@@ -559,6 +561,10 @@ pred_over_grid <- function(object,
     out$gamma_sens <- object$gamma_sens
   if (is_dsgm && !is.null(object$worm_family))
     out$worm_family <- object$worm_family
+  if (is_dsgm) {
+    out$mating <- isTRUE(object$mating)
+    out$p_f    <- object$p_f %||% 0.5
+  }
   out$par_hat  <- par_hat
   out$cov_offset <- pred_cov_offset
   out$type     <- type
@@ -763,20 +769,28 @@ pred_target_grid <- function(object,
       rho <- object$par_hat$rho
       gs  <- if (!is.null(object$gamma_sens)) object$gamma_sens else 0.97
       pois <- identical(object$worm_family, "poisson") || !is.finite(k)
+      # With mating (Poisson burden only), exp(lp) is the mean FEMALE burden
+      mate <- isTRUE(object$mating) && pois
+      pf   <- if (mate) (object$p_f %||% 0.5) else 1
 
       f_target <- list(
         mf_prevalence = function(lp) {
           mu_W <- exp(lp)
-          if (pois) 1 - exp(-mu_W * (1 - exp(-rho)))
+          if (pois) (1 - exp(-mu_W * (1 - exp(-rho)))) *
+                      (if (mate) 1 - exp(-mu_W * (1 - pf) / pf) else 1)
           else      1 - (k / (k + mu_W * (1 - exp(-rho))))^k
         },
         antigen_prevalence = function(lp) {
           mu_W <- exp(lp)
-          if (pois) gs * (1 - exp(-mu_W))
+          if (pois) gs * (1 - exp(-mu_W / pf))
           else      gs * (1 - (k / (k + mu_W))^k)
         },
         worm_burden = function(lp) exp(lp)
       )
+      if (mate) {
+        f_target$total_worm_burden    <- function(lp) exp(lp) / pf
+        f_target$infection_prevalence <- function(lp) 1 - exp(-exp(lp) / pf)
+      }
     }
   }
 
@@ -2232,8 +2246,12 @@ assess_pp <- function(object,
             ## k_i is Inf here, so the Negative Binomial expression below
             ## would evaluate to NaN (Inf/Inf) rather than converging
             ## numerically to this limit.
+            ## With mating, mu_W is the mean female burden (paper eqs
+            ## curve_pois / curve_pois_b).
+            pf_i <- if (isTRUE(refit_i$mating)) (refit_i$p_f %||% 0.5) else 1
             p_mf <- 1 - exp(-mu_W * (1 - exp(-rho_i)))
-            p_ag <- gs * (1 - exp(-mu_W))
+            if (isTRUE(refit_i$mating)) p_mf <- p_mf * (1 - exp(-mu_W * (1 - pf_i) / pf_i))
+            p_ag <- gs * (1 - exp(-mu_W / pf_i))
           } else {
             agg_W <- k_i
             p_mf  <- 1 - (agg_W / (agg_W + mu_W * (1 - exp(-rho_i))))^agg_W

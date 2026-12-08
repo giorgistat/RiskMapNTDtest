@@ -235,6 +235,8 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
       gamma_sens        = gamma_sens,
       fix_k             = fix_k,
       worm_family       = worm_family,       # <-- NEW
+      mating            = mating,
+      p_f               = p_f,
       fix_tau2          = fix_tau2,
       use_mda           = use_mda,
       int_mat           = int_mat,
@@ -569,6 +571,8 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
 ##'   via Monte Carlo Maximum Likelihood using TMB. Supports both a
 ##'   Negative Binomial and an exact Poisson (omega -> infinity limit)
 ##'   latent worm burden.
+##' @param mating,p_f Mated-female MF production (Poisson branch only); see
+##'   \code{dsgm()}.
 ##' @param worm_family Integer; 0 = Negative Binomial, 1 = Poisson. Under
 ##'   Poisson, \code{log_omega} is mapped out of the TMB optimisation via
 ##'   \code{map=} (fixed at its initial value, never differentiated), since
@@ -578,6 +582,7 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
 .dsgm_fit_tmb_lf_mdiag <- function(y_counts, units_m, which_diag, D, coords,
                                    ID_coords, cov_offset, gamma_sens,
                                    fix_k, worm_family = 0L,
+                                   mating = FALSE, p_f = 0.5,
                                    fix_tau2 = NULL, use_mda,
                                    int_mat, survey_times_data, mda_times,
                                    fix_alpha_W, fix_gamma_W, penalty,
@@ -625,6 +630,8 @@ dsgm_fit_tmb <- function(y_prev            = NULL,
     dist_vec             = dist_vec,
     n_loc                = as.integer(n_loc),
     gamma_sens           = gamma_sens,
+    mating               = as.integer(isTRUE(mating)),
+    p_f                  = as.numeric(p_f),
     worm_family          = worm_family_int,
     fix_omega            = as.integer(!is.null(fix_k)),
     fixed_omega_val      = if (!is.null(fix_k)) as.numeric(fix_k) else 0.0,

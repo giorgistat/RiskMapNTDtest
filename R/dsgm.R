@@ -170,6 +170,8 @@ sample_spatial_process_stan_lf <- function(y_counts,
                                            par,
                                            mda_impact    = NULL,
                                            worm_family   = 0L,      # <-- NEW
+                                           mating        = 0L,
+                                           p_f           = 0.5,
                                            n_samples     = 1000,
                                            n_warmup      = 1000,
                                            n_chains      = 4,
@@ -208,6 +210,8 @@ sample_spatial_process_stan_lf <- function(y_counts,
     omega       = omega_val,           # <-- guarded
     alpha       = par$rho,
     gamma_sens  = par$gamma_sens,
+    mating      = as.integer(mating),
+    p_f         = as.numeric(p_f),
     sigma2      = par$sigma2,
     phi         = par$phi
   )
@@ -553,12 +557,17 @@ dsgm_initial_value <- function(y_prev, intensity_data, D, coords, ID_coords,
 ##'   the starting \eqn{\rho} (\code{.sth_windows()}). A number sets every
 ##'   sum to stop there. For \eqn{P(Y = 0)} the tail beyond the limit is
 ##'   bounded by the next term; for positive counts it is dropped.
-##' @param mating Logical (STH, \code{intensity_family = "exact"} only). If
+##' @param mating Logical (STH with \code{intensity_family = "exact"}, or LF
+##'   with \code{worm_family = "poisson"}). If
 ##'   \code{TRUE}, eggs are produced by mated females only: the worm burden
 ##'   of the model is the number of females \eqn{W}, the total is
 ##'   \eqn{W^* \sim NB(\mu / p_f, \omega)}, and a host's females are mated
 ##'   if it harbours at least one male, so that
 ##'   \eqn{P(\tilde W = w) = NB(w; \mu, \omega) - p_f^w NB(w; \mu / p_f, \omega)}.
+##'   For \code{model = "lf_mdiag"} (Poisson burden), \eqn{\mu} is the mean
+##'   female burden, \eqn{P(MF > 0) = [1 - e^{-\mu (1 - p_f)/p_f}]
+##'   [1 - e^{-\mu (1 - e^{-\alpha})}]} and
+##'   \eqn{P(antigen) = \gamma (1 - e^{-\mu / p_f})}.
 ##'   Default \code{FALSE}.
 ##' @param p_f Probability that a worm is female (default 0.5), used when
 ##'   \code{mating = TRUE}.
@@ -652,10 +661,12 @@ dsgm <- function(formula,
   egg_overdisp <- isTRUE(egg_overdisp)
   mating <- isTRUE(mating)
   if (mating) {
-    if (model != "sth")
-      stop("mating = TRUE is currently implemented for model = 'sth' only")
-    if (!identical(intensity_family, "exact"))
+    if (model == "lf_mdiag") {
+      if (worm_family != "poisson")
+        stop("mating = TRUE for model = 'lf_mdiag' requires worm_family = \"poisson\"")
+    } else if (!identical(intensity_family, "exact")) {
       stop("mating = TRUE requires intensity_family = \"exact\"")
+    }
     if (!is.numeric(p_f) || length(p_f) != 1 || p_f <= 0 || p_f >= 1)
       stop("'p_f' must be a single number in (0, 1)")
   }
@@ -1116,6 +1127,7 @@ dsgm <- function(formula,
       coords = coords_u, ID_coords = ID_coords, par = par0,
       mda_impact = mda_impact,
       worm_family = worm_family_int,     # <-- NEW
+      mating = as.integer(mating), p_f = p_f,
       n_samples = n_samples, n_warmup = n_warmup,
       n_chains = n_chains, n_cores = 1,
       adapt_delta = adapt_delta, max_treedepth = max_treedepth,
@@ -1138,6 +1150,8 @@ dsgm <- function(formula,
       gamma_sens        = gamma_sens,
       fix_k             = fix_k,
       worm_family       = worm_family_int,      # <-- NEW
+      mating            = mating,
+      p_f               = p_f,
       use_mda           = use_mda,
       fix_alpha_W       = fix_alpha_W,
       fix_gamma_W       = fix_gamma_W,
@@ -1150,6 +1164,8 @@ dsgm <- function(formula,
     res <- list(
       family            = "lf_mdiag",
       worm_family       = worm_family,          # <-- NEW
+      mating            = mating,
+      p_f               = p_f,
       vary_k            = FALSE,
       y_counts          = y_counts,
       units_m           = units_m,

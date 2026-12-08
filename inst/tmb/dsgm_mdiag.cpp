@@ -22,6 +22,14 @@
 //     Serological     : P(Y = 1) = gamma_sens * {1 - exp(-mu)}
 //   omega is inactive in this branch and must be mapped out from the R side.
 //
+// worm_family == 1 with mating == 1 (paper, eqs curve_pois / curve_pois_b):
+//   mu is the mean FEMALE burden; females and males are independent Poisson
+//   with means mu and mu (1 - p_f) / p_f; MF are produced by mated females
+//   only (polygamy), antigen by worms of either sex:
+//     Parasitological : P(Y > 0) = [1 - exp(-mu (1 - p_f) / p_f)] [1 - exp(-mu (1 - exp(-alpha)))]
+//     Serological     : P(Y = 1) = gamma_sens * {1 - exp(-mu / p_f)}
+//   mating == 0 reproduces the branch above exactly (p_f is then ignored).
+//
 // Optional MDA effect (use_mda == 1):
 //   mu_W(i) = mu_W_star(i) * phi(i)
 //   phi(i)  = prod_{m: t_i > u_m} [1 - alpha_W * cov_m * exp(-(t_i-u_m)/gamma_W)]
@@ -77,6 +85,8 @@ Type objective_function<Type>::operator() ()
   DATA_INTEGER(n_loc);      // Number of unique spatial locations
 
   DATA_SCALAR(gamma_sens);  // Fixed sensitivity of serological test
+  DATA_INTEGER(mating);     // 1 = MF from mated females only (Poisson branch)
+  DATA_SCALAR(p_f);         // probability that a worm is female
 
   DATA_INTEGER(worm_family);      // 0 = Negative Binomial, 1 = Poisson
   DATA_INTEGER(fix_omega);        // 0 = estimate omega, 1 = fix to fixed_omega_val
@@ -193,6 +203,8 @@ Type objective_function<Type>::operator() ()
   vector<Type> mu_fixed = D * beta + cov_offset;
 
   const Type c_alpha     = Type(1.0) - exp(-alpha);
+  const Type q_male      = (Type(1.0) - p_f) / p_f;   // male:female ratio
+  const Type inv_pf      = (mating == 1) ? Type(1.0) / p_f : Type(1.0);
   const Type log_omega_v = poisson_worm ? Type(0.0) : log(omega);
   const Type inv_sigma2  = Type(1.0) / sigma2;
   const Type eps         = Type(1e-10);
@@ -215,11 +227,13 @@ Type objective_function<Type>::operator() ()
 
       Type p;
       if (poisson_worm) {
-        // Exact omega -> infinity limit
+        // Exact omega -> infinity limit; with mating, mu_W is the mean
+        // female burden and the total burden is mu_W / p_f
         if (is_mf(i) == 1) {
           p = Type(1.0) - exp(-mu_W * c_alpha);
+          if (mating == 1) p *= Type(1.0) - exp(-mu_W * q_male);
         } else {
-          p = gamma_sens * (Type(1.0) - exp(-mu_W));
+          p = gamma_sens * (Type(1.0) - exp(-mu_W * inv_pf));
         }
       } else {
         if (is_mf(i) == 1) {
