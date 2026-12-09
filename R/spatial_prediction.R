@@ -1814,7 +1814,7 @@ assess_pp <- function(object,
   }
 
   if(!is.null(user_split)) {
-    iter <- ncol(user_split)
+    iter <- if (is.matrix(user_split)) ncol(user_split) else length(user_split)
   }
   ## ────────────────────── sanity checks (unchanged) ─────────────────────── ##
   if (!is_list_of_riskmapntdtest(object))
@@ -2134,6 +2134,14 @@ assess_pp <- function(object,
             refit_i$prevalence_data <- refit_i$prevalence_data[keep]
             refit_i$egg_counts <- refit_i$egg_counts[keep]
             refit_i$intensity_data <- refit_i$egg_counts[refit_i$egg_counts>0]
+            # pos_hi has one entry per positive count (exact likelihood):
+            # keep the entries of the positives retained in the subset
+            if (!is.null(fit0$pos_hi)) {
+              pos_all <- which(fit0$prevalence_data == 1)
+              keep_i  <- if (is.logical(keep)) which(keep) else keep
+              pos_in  <- keep_i[fit0$prevalence_data[keep_i] == 1]
+              refit_i$pos_hi <- fit0$pos_hi[match(pos_in, pos_all)]
+            }
             if (!is.null(refit_i$std_factor))
               refit_i$std_factor <- refit_i$std_factor[keep]
           } else if(lf_flag) {
