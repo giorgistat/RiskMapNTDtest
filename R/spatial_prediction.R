@@ -2028,6 +2028,7 @@ assess_pp <- function(object,
     if (get_SCRPS) { y_CRPS <- vector("list", n_iter); SCRPS <- vector("list", n_iter) }
     if (get_AnPIT) {
       if (fam == "gaussian") PIT <- vector("list", n_iter) else AnPIT <- vector("list", n_iter)
+      if (lf_flag) AnPIT_mf <- AnPIT_ag <- vector("list", n_iter)
     }
 
     ## containers for hurdle-decomposed diagnostics (STH DSGM fits only —
@@ -2444,6 +2445,12 @@ assess_pp <- function(object,
 
       if (get_AnPIT) {
         if (fam == "gaussian") PIT[[i]] <- PIT_i else AnPIT[[i]] <- rowMeans(AnPIT_i)
+        ## LF DSGM: AnPIT separately for MF (parasitological) and antigen tests
+        if (lf_flag) {
+          g <- is_mf_i == 1
+          AnPIT_mf[[i]] <- if (any(g))  rowMeans(AnPIT_i[, g,  drop = FALSE]) else rep(NA_real_, length(u_val))
+          AnPIT_ag[[i]] <- if (any(!g)) rowMeans(AnPIT_i[, !g, drop = FALSE]) else rep(NA_real_, length(u_val))
+        }
       }
 
       ## aggregate hurdle diagnostics for this fold (STH only)
@@ -2470,6 +2477,10 @@ assess_pp <- function(object,
     if (get_SCRPS) out$model[[model_names[h]]]$score$SCRPS <- SCRPS
     if (get_AnPIT) {
       if (fam == "gaussian") out$model[[model_names[h]]]$PIT <- PIT else out$model[[model_names[h]]]$AnPIT <- AnPIT
+      if (lf_flag) {
+        out$model[[model_names[h]]]$AnPIT_gold <- AnPIT_mf
+        out$model[[model_names[h]]]$AnPIT_alt  <- AnPIT_ag
+      }
     }
 
     ## write hurdle decomposition diagnostics to output (STH only)
