@@ -14,6 +14,7 @@ glgpm_mdiag(
   scale_to_km = TRUE,
   par0 = NULL,
   fix_alpha = NULL,
+  mf_nugget = FALSE,
   messages = TRUE
 )
 }
@@ -44,6 +45,11 @@ all other values are treated as the alternative test.}
 \item{fix_alpha}{Optional value at which to fix \eqn{\alpha}
 (e.g. 0 for the independence model).}
 
+\item{mf_nugget}{Logical; if \code{TRUE}, \eqn{S_2} is replaced by a
+nugget, i.e. independent zero-mean Gaussian effects with variance
+\eqn{\sigma_2^2} at the gold-standard locations (\eqn{\phi_2} is not
+estimated). Default \code{FALSE}.}
+
 \item{messages}{Logical; print progress.}
 }
 \value{
@@ -66,7 +72,7 @@ independence between the two diagnostics.
 
 Parameters are estimated by maximising the Laplace approximation to the
 likelihood (TMB), rather than by Monte Carlo maximum likelihood as in
-the original paper. No nugget effect is included.
+the original paper. A nugget can replace S_2 (see \code{mf_nugget}).
 }
 \references{
 Amoah, B., Diggle, P. J. and Giorgi, E. (2020). A geostatistical

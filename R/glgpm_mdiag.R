@@ -53,18 +53,26 @@
   list(obj = obj, u1 = u1, u2 = u2)
 }
 
+## log(phi_2) used to turn S2 into a nugget: with phi_2 = 1e-6 (in the units of
+## the coordinates) the correlation between distinct locations is exp(-d/1e-6),
+## i.e. zero, so S2 is independent across locations (shared by surveys at the
+## same location).
+.mdiag_log_phi_nugget <- log(1e-6)
+
 ## Fit on a subset of rows; returns theta (full vector), opt and sdreport
 ##' @keywords internal
-.mdiag_fit_rows <- function(prep, rows, theta0, fix_alpha = NULL, messages = TRUE) {
+.mdiag_fit_rows <- function(prep, rows, theta0, fix_alpha = NULL, messages = TRUE,
+                            mf_nugget = FALSE) {
   fixed <- character(0)
   if (!is.null(fix_alpha)) { theta0["alpha"] <- fix_alpha; fixed <- "alpha" }
+  if (isTRUE(mf_nugget)) { theta0["log_phi2"] <- .mdiag_log_phi_nugget; fixed <- c(fixed, "log_phi2") }
   m <- .mdiag_make_obj(prep, rows, theta0, fixed)
   if (messages) message("Maximising the Laplace-approximate likelihood...")
   opt <- stats::nlminb(m$obj$par, m$obj$fn, m$obj$gr,
                        control = list(iter.max = 1000, eval.max = 2000,
                                       trace = if (messages) 10 else 0))
   sdr <- TMB::sdreport(m$obj)
-  free  <- setdiff(.mdiag_par_names(ncol(prep$X)), if (!is.null(fix_alpha)) "alpha")
+  free  <- setdiff(.mdiag_par_names(ncol(prep$X)), fixed)
   theta <- theta0
   theta[free] <- opt$par
   V <- matrix(0, length(theta), length(theta), dimnames = list(names(theta), names(theta)))
@@ -89,7 +97,7 @@
 ##'
 ##' Parameters are estimated by maximising the Laplace approximation to the
 ##' likelihood (TMB), rather than by Monte Carlo maximum likelihood as in
-##' the original paper. No nugget effect is included.
+##' the original paper. A nugget can replace S_2 (see \code{mf_nugget}).
 ##'
 ##' @param formula Formula with the number of positives on the left-hand side
 ##'   and covariates on the right (e.g. \code{Positive ~ 1}). The same
@@ -108,6 +116,10 @@
 ##'   \code{phi_1}, \code{sigma2_2}, \code{phi_2}.
 ##' @param fix_alpha Optional value at which to fix \eqn{\alpha}
 ##'   (e.g. 0 for the independence model).
+##' @param mf_nugget Logical; if \code{TRUE}, \eqn{S_2} is replaced by a
+##'   nugget, i.e. independent zero-mean Gaussian effects with variance
+##'   \eqn{\sigma_2^2} at the gold-standard locations (\eqn{\phi_2} is not
+##'   estimated). Default \code{FALSE}.
 ##' @param messages Logical; print progress.
 ##'
 ##' @return An object of class \code{c("RiskMapNTDtest_mdiag", "RiskMapNTDtest")}
@@ -124,7 +136,8 @@
 ##' @author Emanuele Giorgi
 glgpm_mdiag <- function(formula, data, den, diagnostic, gold,
                         convert_to_crs = NULL, scale_to_km = TRUE,
-                        par0 = NULL, fix_alpha = NULL, messages = TRUE) {
+                        par0 = NULL, fix_alpha = NULL, mf_nugget = FALSE,
+                        messages = TRUE) {
   if (!inherits(data, "sf")) stop("'data' must be an sf object")
   den_name  <- deparse(substitute(den))
   diag_name <- deparse(substitute(diagnostic))
@@ -162,13 +175,14 @@ glgpm_mdiag <- function(formula, data, den, diagnostic, gold,
       c(0.5 * log(par0$sigma2_1), log(par0$phi_1), 0.5 * log(par0$sigma2_2), log(par0$phi_2))
   }
 
-  fit <- .mdiag_fit_rows(prep, seq_along(y), theta0, fix_alpha, messages)
+  fit <- .mdiag_fit_rows(prep, seq_along(y), theta0, fix_alpha, messages, mf_nugget)
   if (fit$opt$convergence != 0) warning("nlminb: ", fit$opt$message)
 
   out <- list(formula = formula, data_sf = data, D = X, y = y, units_m = n,
               is_gold = is_gold, gold = gold, den_name = den_name,
               diag_name = diag_name, scale_to_km = scale_to_km,
-              fix_alpha = fix_alpha, theta = fit$theta, cov = fit$cov,
+              fix_alpha = fix_alpha, mf_nugget = mf_nugget,
+              theta = fit$theta, cov = fit$cov,
               par_hat = .mdiag_par_list(fit$theta, colnames(X)),
               log.lik = -fit$opt$objective, opt = fit$opt,
               family = "mdiag_glgpm", call = match.call())
@@ -229,6 +243,7 @@ summary.RiskMapNTDtest_mdiag <- function(object, ..., conf_level = 0.95) {
                      "sigma2 (gold standard)", "phi (gold standard)")
   colnames(tab) <- c("Estimate", "Lower", "Upper")
   if (!is.null(object$fix_alpha)) tab["alpha", 2:3] <- NA
+  if (isTRUE(object$mf_nugget)) tab["phi (gold standard)", ] <- NA
   out <- list(table = tab, log.lik = object$log.lik, gold = object$gold,
               conf_level = conf_level, convergence = object$opt$convergence)
   class(out) <- "summary.RiskMapNTDtest_mdiag"
@@ -296,7 +311,8 @@ print.summary.RiskMapNTDtest_mdiag <- function(x, ...) {
     theta <- fit0$theta
     if (!keep_par_fixed) {
       if (messages) message("\nRe-estimating model for subset ", i)
-      theta <- .mdiag_fit_rows(prep, in_id, theta, fit0$fix_alpha, messages = FALSE)$theta
+      theta <- .mdiag_fit_rows(prep, in_id, theta, fit0$fix_alpha, messages = FALSE,
+                               mf_nugget = isTRUE(fit0$mf_nugget))$theta
     }
     if (messages) message("Spatial prediction for subset ", i)
     pl <- .mdiag_par_list(theta, colnames(fit0$D))
