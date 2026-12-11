@@ -263,13 +263,23 @@ print.summary.RiskMapNTDtest_mdiag <- function(x, ...) {
     d <- sqrt(pmax(outer(rowSums(A^2), rowSums(B^2), "+") - 2 * A %*% t(B), 0))
     exp(-d / phi)
   }
+  # Conditional simulation of S at test locations given S at training locations.
+  # Held-out locations very close to training locations have conditional
+  # variance close to zero, so C can be numerically indefinite: it is
+  # symmetrised and factorised by eigendecomposition with negative eigenvalues
+  # set to zero, rather than by Cholesky.
   krige <- function(S_tr, loc_tr, loc_te, sigma, phi) {
     A_tr <- prep$coords_loc[loc_tr, , drop = FALSE]
     A_te <- prep$coords_loc[loc_te, , drop = FALSE]
     R_x  <- expcor(A_te, A_tr, phi)
-    W    <- R_x %*% solve(expcor(A_tr, A_tr, phi))
+    R_tr <- expcor(A_tr, A_tr, phi)
+    diag(R_tr) <- diag(R_tr) + 1e-8
+    U_tr <- chol(R_tr)
+    W    <- t(backsolve(U_tr, forwardsolve(t(U_tr), t(R_x))))   # R_x R_tr^{-1}
     C    <- sigma^2 * (expcor(A_te, A_te, phi) - W %*% t(R_x))
-    L    <- t(chol(C + diag(1e-8 * sigma^2, nrow(C))))
+    C    <- (C + t(C)) / 2
+    ev   <- eigen(C, symmetric = TRUE)
+    L    <- ev$vectors %*% diag(sqrt(pmax(ev$values, 0)), nrow(C))
     W %*% S_tr + L %*% matrix(stats::rnorm(nrow(C) * ncol(S_tr)), nrow(C))
   }
   npit <- function(y, Fk) {
