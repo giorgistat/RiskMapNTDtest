@@ -1973,6 +1973,24 @@ assess_pp <- function(object,
   for (h in seq_len(n_models)) {
 
     fit0      <- object[[h]]
+
+    ## Multiple-diagnostic GLGPM (Amoah et al., 2020): handled separately
+    if (inherits(fit0, "RiskMapNTDtest_mdiag")) {
+      if (messages) message(sprintf("\nModel '%s' (multiple-diagnostic GLGPM)", model_names[h]))
+      if (nrow(fit0$data_sf) != n_obs)
+        stop("model '", model_names[h], "' was fitted to ", nrow(fit0$data_sf),
+             " rows but the first model has ", n_obs,
+             ": all models must be fitted to the same data rows")
+      n_draw_md <- length(seq((control_sim$burnin %||% 0) + 1, control_sim$n_sim, by = control_sim$thin %||% 1))
+      res_md <- .assess_mdiag_glgpm(fit0, data_split$splits[seq_len(n_iter)],
+                                    keep_par_fixed, n_draw_md,
+                                    get_CRPS, get_SCRPS, get_AnPIT, messages)
+      out$model[[model_names[h]]] <- res_md$model
+      for (i in seq_len(n_iter))
+        if (is.null(out$test_set[[i]])) out$test_set[[i]] <- res_md$test_set[[i]]
+      next
+    }
+
     par_hat   <- coef(fit0)
     den_name  <- as.character(fit0$call$den)
     fam       <- fit0$family
